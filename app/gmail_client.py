@@ -7,25 +7,43 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 BODY_TRUNCATE_LENGTH = 6000
 
-# Broad on purpose - this just keeps obviously-irrelevant mail (newsletters,
-# receipts, personal mail) away from the classifier entirely. Patterns and
-# Haiku still do the real filtering on whatever matches here.
-JOB_RELATED_TERMS = (
-    "interview",
-    "interviewing",
-    "application",
-    "applied",
-    "offer",
-    "recruiter",
-    "recruiting",
-    "hiring",
-    "candidate",
-    "position",
-    "onsite",
-    '"phone screen"',
-    '"next steps"',
+# ATS vendors send confirmation/interview/rejection mail from these domains
+# on behalf of whatever employer is using them - sender-based match, so it
+# goes straight through regardless of phrasing.
+ATS_SENDER_DOMAINS = (
+    "greenhouse-mail.io",
+    "ashbyhq.com",
+    "lever.co",
+    "smartrecruiters.com",
+    "myworkday.com",
+    "icims.com",
+    "taleo.net",
+    "applytojob.com",
+    "modernhire.com",
 )
-DEFAULT_SYNC_QUERY = "in:inbox newer_than:30d (" + " OR ".join(JOB_RELATED_TERMS) + ")"
+
+# Phrases instead of bare words like "offer" or "candidate" - those match too
+# much newsletter/marketing noise. Patterns and Haiku still do the real
+# filtering on whatever matches here.
+JOB_RELATED_PHRASES = (
+    '"your application"',
+    '"application received"',
+    '"thank you for applying"',
+    '"thanks for applying"',
+    "interview",
+    "assessment",
+    '"thank you for your interest"',
+    '"application update"',
+    '"application status"',
+)
+
+DEFAULT_SYNC_QUERY = (
+    "-in:sent -in:drafts -in:trash -in:spam (from:("
+    + " OR ".join(ATS_SENDER_DOMAINS)
+    + ") OR "
+    + " OR ".join(JOB_RELATED_PHRASES)
+    + ")"
+)
 
 
 class GmailReauthRequired(Exception):

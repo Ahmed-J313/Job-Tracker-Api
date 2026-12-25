@@ -1,7 +1,13 @@
 import base64
 from unittest.mock import MagicMock, patch
 
-from app.gmail_client import DEFAULT_SYNC_QUERY, extract_body_text, get_message_summary, list_recent_message_ids
+from app.gmail_client import (
+    ATS_SENDER_DOMAINS,
+    DEFAULT_SYNC_QUERY,
+    extract_body_text,
+    get_message_summary,
+    list_recent_message_ids,
+)
 
 
 def _b64(text):
@@ -17,8 +23,25 @@ def test_list_recent_message_ids_uses_job_related_prefilter_by_default():
 
     sent_params = mock_get.call_args.kwargs["params"]
     assert sent_params["q"] == DEFAULT_SYNC_QUERY
-    for term in ("interview", "application", "offer", "recruiter"):
-        assert term in sent_params["q"]
+    for domain in ATS_SENDER_DOMAINS:
+        assert domain in sent_params["q"]
+    for phrase in ("interview", "assessment", "your application", "thank you for applying"):
+        assert phrase in sent_params["q"]
+
+
+def test_default_sync_query_drops_bare_junk_words():
+    for word in ("offer", "position", "candidate", "next steps", "hiring", "recruiting"):
+        assert word not in DEFAULT_SYNC_QUERY
+
+
+def test_default_sync_query_has_no_time_window():
+    assert "newer_than" not in DEFAULT_SYNC_QUERY
+
+
+def test_default_sync_query_covers_archived_mail():
+    assert "in:inbox" not in DEFAULT_SYNC_QUERY
+    for excluded in ("-in:sent", "-in:drafts", "-in:trash", "-in:spam"):
+        assert excluded in DEFAULT_SYNC_QUERY
 
 
 def test_list_recent_message_ids_can_override_query():
