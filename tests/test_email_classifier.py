@@ -270,6 +270,140 @@ def test_analyze_email_platform_sender_skips_without_llm_call():
     assert result.status is None
 
 
+def test_analyze_email_draft_nudge_skips_without_llm_call():
+    # Real text from the goldman/oracle draft-nudge eval case - caught by
+    # the deterministic pattern check, never reaches the LLM at all.
+    email = {
+        "subject": "Continue to apply for the job Junior Helpdesk Support",
+        "sender": "hdow.fa.sender@workflow.email.us-ashburn-1.ocs.oraclecloud.com",
+        "snippet": "We saved a draft of your job application.",
+        "body": (
+            "We saved a draft of your job application for the job Junior Helpdesk Support. "
+            "We invite you to complete and submit your job application."
+        ),
+    }
+    with patch("app.email_classifier.llm_classify_and_match") as mock_llm:
+        result = analyze_email(email, [])
+    mock_llm.assert_not_called()
+    assert result.confident is True
+    assert result.application_id is None
+    assert result.auto_create is False
+    assert result.suggested_company is None
+
+
+def test_analyze_email_assessment_step_is_not_mistaken_for_draft_nudge():
+    # Same "complete"/"next step" vocabulary as a draft nudge, but this is
+    # real pipeline progress (HireVue assessment) - must not be skipped.
+    email = {
+        "subject": "Complete the next step in the hiring process",
+        "sender": "noreply@mail.modernhire.com",
+        "snippet": "Complete your assessment - HireVue virtual job tryout, the next step.",
+        "body": "Complete your assessment - this HireVue virtual job tryout is the next step in our process.",
+    }
+    apps = [FakeApplication(1, "Citizens", role_title="Teller", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status="interviewing",
+        status_confidence="high",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        reason="assessment step, real pipeline progress",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is True
+    assert result.application_id == 1
+    assert result.status == "interviewing"
+
+
+def test_analyze_email_marketing_followup_skips_without_llm_call():
+    # Real text from the robert-half job-alert eval case.
+    email = {
+        "subject": "Alex, find your next opportunity with us",
+        "sender": "no.reply@email.roberthalf.com",
+        "snippet": "Thanks again for applying to the Help Desk/Desktop Support Analyst position.",
+        "body": (
+            "Alex, find your next opportunity with us. Thanks again for applying to the Help "
+            "Desk/Desktop Support Analyst position. Check out our website for even more jobs. Search jobs now."
+        ),
+    }
+    with patch("app.email_classifier.llm_classify_and_match") as mock_llm:
+        result = analyze_email(email, [])
+    mock_llm.assert_not_called()
+    assert result.confident is True
+    assert result.auto_create is False
+    assert result.suggested_company is None
+
+
+def test_analyze_email_ats_vendor_suggestion_goes_to_review_not_create():
+    email = {
+        "subject": "Continue to apply for the job Software Engineer",
+        "sender": "GSRecruiting@oracle.com",
+        "snippet": "application update",
+        "body": "Your application has been submitted successfully.",
+    }
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Oracle",
+        suggested_role="Software Engineer",
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        reason="model mistakenly extracted the ATS vendor as the employer",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, [])
+    assert result.confident is False
+    assert result.auto_create is False
+    assert result.suggested_company is None
+
+
+def test_analyze_email_dedupe_before_auto_create_updates_instead_of_duplicating():
+    # If the dedupe step resolves to an existing application for the same
+    # company + role, that must win over auto-create every time - never a
+    # duplicate application for a company already on file.
+    email = {
+        "subject": "Thank you for applying!",
+        "sender": "acme@workday.com",
+        "snippet": "applied",
+        "body": "Your application for Backend Engineer-1111 has been received.",
+    }
+    apps = [FakeApplication(1, "Acme", role_title="Backend Engineer-1111", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Backend Engineer-1111",
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        reason="confirmation for Acme req 1111",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.auto_create is False
+    assert result.application_id == 1
+    assert result.confident is True
+
+
 def test_analyze_email_interview_invite_from_untracked_employer_suggests_creation():
     email = {
         "subject": "Elevate New York - Info Session Confirmation",
@@ -289,6 +423,8 @@ def test_analyze_email_interview_invite_from_untracked_employer_suggests_creatio
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="employer-hosted info session the person registered for, not on file",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -350,6 +486,8 @@ def test_analyze_email_escalates_to_llm_when_ambiguous():
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="mentions interview",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -373,6 +511,8 @@ def test_analyze_email_confident_match_no_status_change_is_skipped_not_reviewed(
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirms receipt, no status signal",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -398,6 +538,8 @@ def test_analyze_email_unmatched_high_confidence_noise_skips_silently():
         suggested_role=None,
         is_noise=True,
         noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="generic career newsletter, not tied to a specific application",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -424,6 +566,8 @@ def test_analyze_email_unmatched_uncertain_not_noise_goes_to_review():
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="not sure what this is about",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -448,6 +592,8 @@ def test_analyze_email_unmatched_status_signal_never_silently_skipped():
         suggested_role=None,
         is_noise=True,
         noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="looks like noise but actually signals a rejection",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -473,6 +619,8 @@ def test_analyze_email_contradictory_unrelated_but_status_bearing_goes_to_review
         suggested_role=None,
         is_noise=True,
         noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="contradictory analysis - claims unrelated but signals rejection",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -494,6 +642,8 @@ def test_analyze_email_llm_confidently_unrelated_skips_silently():
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="unrelated receipt",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -526,6 +676,8 @@ def test_analyze_email_dedupe_same_requisition_updates_existing():
         suggested_role="Backend Engineer-1111",
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirmation for Acme req 1111",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -535,9 +687,10 @@ def test_analyze_email_dedupe_same_requisition_updates_existing():
     assert result.suggested_company is None
 
 
-def test_analyze_email_dedupe_different_requisition_suggests_new_application():
-    # Rule b: same company + clearly different requisition -> new
-    # application suggestion, not an update to the existing role.
+def test_analyze_email_dedupe_different_requisition_auto_creates_separate_application():
+    # Rule b: same company + clearly different requisition, with an
+    # explicit submitted confirmation -> auto-create a separate
+    # application, not an update to the existing role.
     email = {
         "subject": "Thank you for applying!",
         "sender": "acme@workday.com",
@@ -556,11 +709,14 @@ def test_analyze_email_dedupe_different_requisition_suggests_new_application():
         suggested_role="Frontend Engineer-2222",
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirmation for a different Acme role, req 2222",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
-    assert result.confident is False
+    assert result.confident is True
+    assert result.auto_create is True
     assert result.application_id is None
     assert result.suggested_company == "Acme"
     assert result.suggested_role == "Frontend Engineer-2222"
@@ -587,6 +743,8 @@ def test_analyze_email_dedupe_unknown_role_single_existing_updates_it():
         suggested_role="Universal Banker",
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="rejection for Citi, but matched as a new application by mistake",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -621,6 +779,8 @@ def test_analyze_email_dedupe_unknown_role_multiple_existing_goes_to_review():
         suggested_role="Unknown",
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirmation for Citi, role unclear",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -630,9 +790,10 @@ def test_analyze_email_dedupe_unknown_role_multiple_existing_goes_to_review():
     assert result.suggested_company is None
 
 
-def test_analyze_email_dedupe_terminal_existing_different_role_suggests_new_application():
+def test_analyze_email_dedupe_terminal_existing_different_role_auto_creates_separate_application():
     # Rule e: existing is offer/rejected + confirmation for a different
-    # role -> a separate application, not a touch to the closed-out one.
+    # role -> a separate application gets auto-created, not a touch to
+    # the closed-out one.
     email = {
         "subject": "Thank you for applying!",
         "sender": "acme@workday.com",
@@ -651,11 +812,14 @@ def test_analyze_email_dedupe_terminal_existing_different_role_suggests_new_appl
         suggested_role="Frontend Engineer-2222",
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirmation for a new Acme role, req 2222",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
-    assert result.confident is False
+    assert result.confident is True
+    assert result.auto_create is True
     assert result.application_id is None
     assert result.suggested_company == "Acme"
     assert result.suggested_role == "Frontend Engineer-2222"
@@ -682,6 +846,8 @@ def test_analyze_email_dedupe_same_role_reapplication_after_terminal_suggests_ne
         suggested_role="Backend Engineer-1111",
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="fresh confirmation for the same req, already rejected on file",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -713,6 +879,8 @@ def test_analyze_email_matched_application_reapplication_after_terminal_goes_to_
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirms the application was received",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -745,6 +913,8 @@ def test_analyze_email_matched_application_contradictory_noise_goes_to_review():
         suggested_role=None,
         is_noise=True,
         noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="contradictory - flagged as noise but also signals rejection",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -773,6 +943,8 @@ def test_analyze_email_dedupe_matched_contradictory_noise_goes_to_review():
         suggested_role="Backend Engineer-1111",
         is_noise=True,
         noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="contradictory - flagged as noise but also signals rejection",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -782,7 +954,9 @@ def test_analyze_email_dedupe_matched_contradictory_noise_goes_to_review():
     assert result.suggested_company is None
 
 
-def test_analyze_email_new_application_confirmation_suggests_creation():
+def test_analyze_email_new_application_confirmation_auto_creates():
+    # Explicit, confident submitted/received confirmation for an employer
+    # not on file at all - this is exactly what Phase 3 auto-creates.
     email = {"subject": "Thanks for applying to Stripe!", "sender": "no-reply@stripe.com", "snippet": "received", "body": "received"}
     apps = [FakeApplication(1, "Acme Corp", status="applied")]
     fake_analysis = EmailAnalysis(
@@ -796,17 +970,21 @@ def test_analyze_email_new_application_confirmation_suggests_creation():
         suggested_role="Software Engineer, New Grad",
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirms a new application to Stripe, not on file",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
-    assert result.confident is False
+    assert result.confident is True
+    assert result.auto_create is True
     assert result.application_id is None
+    assert result.status == "applied"
     assert result.suggested_company == "Stripe"
     assert result.suggested_role == "Software Engineer, New Grad"
 
 
-def test_analyze_email_new_application_confirmation_defaults_unknown_role():
+def test_analyze_email_auto_create_defaults_unknown_role():
     email = {"subject": "We received your application", "sender": "no-reply@noom.com", "snippet": "received", "body": "received"}
     apps = []
     fake_analysis = EmailAnalysis(
@@ -820,12 +998,42 @@ def test_analyze_email_new_application_confirmation_defaults_unknown_role():
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="confirms a new application to Noom, role not stated",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
+    assert result.auto_create is True
     assert result.suggested_company == "Noom"
     assert result.suggested_role == "Unknown"
+
+
+def test_analyze_email_interview_signal_for_unknown_employer_stays_suggestion():
+    # Interview/rejection/offer mail for an employer not on file stays a
+    # suggestion in this phase - never silently auto-created.
+    email = {"subject": "Interview invite", "sender": "hr@acme.com", "snippet": "interview", "body": "interview"}
+    apps = []
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="interviewing",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Engineer",
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        reason="interview invite from an employer not on file",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.auto_create is False
+    assert result.suggested_company == "Acme"
 
 
 def test_analyze_email_no_llm_configured_goes_to_review():
@@ -850,6 +1058,8 @@ def test_analyze_email_medium_match_confidence_goes_to_review_not_auto_update():
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="probably Acme Corp but not fully sure",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -872,6 +1082,8 @@ def test_analyze_email_medium_status_confidence_goes_to_review_not_auto_update()
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="sounds like an interview but wording is vague",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -893,6 +1105,8 @@ def test_analyze_email_high_confidence_both_auto_updates():
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="clear match and clear signal",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -916,11 +1130,49 @@ def test_analyze_email_rejects_hallucinated_application_id():
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="hallucinated",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
     assert result.confident is False
+
+
+def test_analyze_email_llm_high_confidence_pick_rejected_when_same_company_ambiguous():
+    # Two Citizens roles on file, neither requisition named in the email -
+    # the LLM claiming "high" confidence in one specific pick must not be
+    # trusted blindly; this must land in review, matching "unknown role
+    # with multiple same-company applications goes to review."
+    email = {
+        "subject": "Reminder: Complete the next step in the Citizens hiring process",
+        "sender": "noreply@mail.modernhire.com",
+        "snippet": "complete your next step",
+        "body": "We've not received your next step for our Citizens Teller - Part Time role.",
+    }
+    apps = [
+        FakeApplication(1, "Citizens", role_title="Citizens Teller - Part Time-50199", status="applied"),
+        FakeApplication(2, "Citizens", role_title="Citizens Teller - Part Time-50038", status="applied"),
+    ]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status="interviewing",
+        status_confidence="high",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        reason="claims high confidence in application 1 despite no distinguishing signal in the text",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
 
 
 # ---------- llm_classify_and_match ----------
@@ -945,6 +1197,8 @@ def test_llm_classify_and_match_calls_anthropic(monkeypatch):
         suggested_role=None,
         is_noise=False,
         noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
         reason="x",
     )
     mock_response = MagicMock(parsed_output=fake_parsed)

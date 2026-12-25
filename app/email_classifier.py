@@ -55,6 +55,7 @@ class EmailResult:
     reason: str
     suggested_company: Optional[str] = None
     suggested_role: Optional[str] = None
+    auto_create: bool = False
 
 
 def _normalize(text):
@@ -295,6 +296,8 @@ class EmailAnalysis(BaseModel):
     suggested_role: Optional[str]
     is_noise: bool
     noise_confidence: Literal["high", "medium", "low"]
+    is_incomplete_application: bool
+    incomplete_application_confidence: Literal["high", "medium", "low"]
     reason: str
 
 
@@ -341,7 +344,9 @@ Status changes only ever move forward: applied -> interviewing -> offer OR rejec
 
 If this doesn't match any application on file, decide separately whether it represents a real hiring-process touchpoint with a specific employer not on file - an application confirmation, an interview invite or scheduled interview, a rejection, an offer, or an employer-hosted event/info session the person registered for - as opposed to something that isn't tied to a specific employer's hiring process (a job platform/board notification, a newsletter, a job alert digest, or recruiter cold outreach).
 
-Separately, judge whether this email itself is noise: a newsletter, a job-alert digest, a job platform/board notification, generic recruiting marketing, or recruiter cold outreach. An application confirmation, interview, assessment, rejection, offer, a specific employer's event/info session, or mail you're genuinely unsure about is never noise - only mark it noise when you're confident it's one of those categories and nothing else.
+Separately, judge whether this email itself is noise: a newsletter, a job-alert digest, a job platform/board notification, generic recruiting marketing, or recruiter cold outreach - including a marketing follow-up that references a prior application (e.g. "thanks again for applying") while its primary purpose is promoting more jobs, a search tool, or a newsletter. Judge by the email's PRIMARY purpose, not merely whether it mentions an application. An application confirmation, interview, assessment, rejection, offer, a specific employer's event/info session, or mail you're genuinely unsure about is never noise - only mark it noise when you're confident it's one of those categories and nothing else.
+
+Also judge separately whether this is a saved-draft or incomplete-application reminder: "complete/continue/finish your application", "your application is incomplete", "not yet submitted", or a reminder to submit. This is never true for an actual received/submitted confirmation, an interview or assessment step (HireVue, a virtual job tryout, "complete your assessment", a "next step" in the process), a rejection, or an offer.
 
 Respond with:
 - is_job_related: true only if this is clearly about one of these applications or the person's job search
@@ -349,11 +354,13 @@ Respond with:
 - application_match_confidence: how confident you are in that match
 - status: what this email signals about status, or null if it doesn't indicate one
 - status_confidence: how confident you are in that status signal
-- suggest_new_application: true only if application_id is null AND this is a real hiring-process touchpoint with a specific employer not on file (application confirmation, interview, rejection, offer, or a hiring event/info session) - false for job platforms/boards, newsletters, job alerts, or recruiter cold outreach
-- suggested_company: if suggest_new_application is true, the employer's name, otherwise null
+- suggest_new_application: true only if application_id is null AND this is a real hiring-process touchpoint with a specific employer not on file (application confirmation, interview, rejection, offer, or a hiring event/info session) - false for job platforms/boards, newsletters, job alerts, marketing follow-ups, recruiter cold outreach, or a saved-draft/incomplete-application reminder
+- suggested_company: if suggest_new_application is true, the actual employer's name - never an ATS/recruiting platform vendor (Oracle, Workday, Greenhouse, Lever, Ashby, SmartRecruiters, iCIMS, Taleo, Dayforce, Modern Hire/HireVue, Jobvite, ApplyToJob) even if that's who the email was sent through - if the real employer can't be identified from the subject, body, or sender display name, leave this null and set suggest_new_application to false
 - suggested_role: if suggest_new_application is true, your best guess at the role/title mentioned, or "Unknown" if it's not stated - otherwise null
-- is_noise: true only if this is a newsletter, job-alert digest, job platform/board notification, generic recruiting marketing, or recruiter cold outreach - never true for a confirmation, interview, assessment, rejection, offer, a specific employer's event, or anything you're genuinely unsure about
+- is_noise: true only if this is a newsletter, job-alert digest, job platform/board notification, generic recruiting marketing, a marketing follow-up, or recruiter cold outreach - never true for a confirmation, interview, assessment, rejection, offer, a specific employer's event, or anything you're genuinely unsure about
 - noise_confidence: how confident you are in that is_noise judgment
+- is_incomplete_application: true only for a saved-draft or not-yet-submitted application reminder - never true for a confirmation, an interview/assessment step, a rejection, or an offer
+- incomplete_application_confidence: how confident you are in that is_incomplete_application judgment
 - reason: one sentence explaining your reasoning"""
 
     try:
@@ -392,6 +399,12 @@ def analyze_email(email, applications):
     text = f"{email['subject']} {email['snippet']}"
     match_text = f"{email['subject']} {email['snippet']} {email.get('body', '')}"
 
+    if is_incomplete_application(match_text):
+        return EmailResult(None, None, True, "Saved draft / incomplete application, never submitted.")
+
+    if is_marketing_followup(match_text):
+        return EmailResult(None, None, True, "Marketing follow-up referencing a prior application, not a new touchpoint.")
+
     status, status_confident = pattern_classify_status(text)
     application, match_confident = pattern_match_application(match_text, applications)
 
@@ -413,32 +426,87 @@ def analyze_email(email, applications):
     if not match_confident:
         if analysis.is_job_related and analysis.application_match_confidence == "high" and analysis.application_id is not None:
             valid_ids = {a.id for a in applications}
-            application = next((a for a in applications if a.id == analysis.application_id), None) if analysis.application_id in valid_ids else None
+            candidate = next((a for a in applications if a.id == analysis.application_id), None) if analysis.application_id in valid_ids else None
+            if candidate is not None:
+                # The LLM's self-reported "high" confidence isn't enough on
+                # its own when there's more than one application for this
+                # company - re-verify against the actual text instead of
+                # trusting an arbitrary pick among equally-plausible roles.
+                same_company = [a for a in applications if _normalize_company(a.company) == _normalize_company(candidate.company)]
+                if len(same_company) > 1:
+                    resolved, outcome = _match_role(match_text, same_company)
+                    application = resolved if outcome == "matched" else None
+                else:
+                    application = candidate
+            else:
+                application = None
         else:
             application = None
 
     if application is None:
         if status is None and not analysis.is_job_related and analysis.application_match_confidence == "low":
             return EmailResult(None, None, True, "Not related to any application on file.")
+
+        if status is None and analysis.is_incomplete_application and analysis.incomplete_application_confidence == "high":
+            return EmailResult(None, None, True, analysis.reason)
+
         if analysis.suggest_new_application and analysis.suggested_company:
+            if _is_ats_vendor_name(analysis.suggested_company):
+                return EmailResult(
+                    None,
+                    None,
+                    False,
+                    "Suggested employer looks like an ATS/platform vendor, not the real employer - needs a human to identify who this is actually from.",
+                )
+
             # Dedupe before create - same company alone isn't enough to call
             # this an update: same role/requisition is an update, a clearly
             # different role is a separate application, an unstated role
             # with several candidates needs a human, and a role that's
-            # already closed out never gets silently reopened.
-            same_company = [a for a in applications if _normalize(a.company) == _normalize(analysis.suggested_company)]
+            # already closed out never gets silently reopened or treated as
+            # a routine auto-create.
+            same_company = [a for a in applications if _normalize_company(a.company) == _normalize_company(analysis.suggested_company)]
             if same_company:
                 matched_app, outcome = _match_role(match_text, same_company)
                 if outcome == "ambiguous" or (outcome == "matched" and _is_contradictory_noise(analysis, status)):
                     return EmailResult(None, None, False, analysis.reason)
-                if outcome == "matched" and not _is_reapplication_after_terminal(matched_app, status):
+                if outcome == "matched":
+                    if _is_reapplication_after_terminal(matched_app, status):
+                        return EmailResult(
+                            None,
+                            None,
+                            False,
+                            analysis.reason,
+                            suggested_company=analysis.suggested_company,
+                            suggested_role=analysis.suggested_role or "Unknown",
+                        )
                     if status is None:
                         return EmailResult(
                             matched_app.id, None, True, "Matched to an application, but no status change was signaled."
                         )
                     return EmailResult(matched_app.id, status, True, analysis.reason)
-                # "no_match", or "matched" but reapplying after a terminal
-                # status - either way this is its own thing, not an update.
+                # outcome == "no_match" - a genuinely different role for an
+                # employer already on file, falls through to the
+                # auto-create-or-suggest decision below like any other new
+                # employer.
+
+            # Genuinely new - no application for this company at all, or a
+            # clearly different role. Auto-create only for an explicit,
+            # confident submitted/received confirmation (status is only
+            # ever "applied" here with high confidence, by construction
+            # above) - an interview, rejection, or offer signal for an
+            # employer not on file stays a suggestion rather than an
+            # auto-create, until this has more real-world mileage.
+            if status == "applied":
+                return EmailResult(
+                    None,
+                    status,
+                    True,
+                    analysis.reason,
+                    suggested_company=analysis.suggested_company,
+                    suggested_role=analysis.suggested_role or "Unknown",
+                    auto_create=True,
+                )
             return EmailResult(
                 None,
                 None,
