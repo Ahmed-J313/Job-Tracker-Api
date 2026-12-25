@@ -147,12 +147,14 @@ EVAL_CASES = [
 
 
 def _actual_kind(result):
+    if result.auto_create:
+        return "new_application"
     if result.confident and result.application_id and result.status:
         return "update"
     if result.confident:
         return "skip"
     if result.suggested_company:
-        return "new_application"
+        return "new_application_suggestion"
     return "review"
 
 
