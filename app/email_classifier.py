@@ -61,6 +61,58 @@ def _normalize(text):
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
+# Legal suffixes don't carry meaning for dedupe purposes ("Robert Half Inc"
+# is "Robert Half"). Stripped with word boundaries so "Co" doesn't eat
+# "Company Name" style strings mid-word.
+COMPANY_LEGAL_SUFFIXES_RE = re.compile(
+    r"\b(incorporated|corporation|corp|company|holdings|limited|ltd|llc|llp|lp|plc|inc|co)\b\.?",
+    re.IGNORECASE,
+)
+
+# Known brand variants legal-suffix stripping alone can't resolve - curated
+# and exact on purpose. Loose substring matching here would also wrongly
+# collapse unrelated companies ("Citi" is a literal substring of "Citizens").
+COMPANY_NAME_ALIASES = {
+    "citibank": "citi",
+    "citizensbank": "citizens",
+}
+
+
+def _normalize_company(company):
+    if not company:
+        return ""
+    stripped = COMPANY_LEGAL_SUFFIXES_RE.sub("", company)
+    norm = _normalize(stripped)
+    return COMPANY_NAME_ALIASES.get(norm, norm)
+
+
+# ATS/recruiting platform vendors - never the real employer, no matter who
+# the email was sent through.
+ATS_VENDOR_NAMES = (
+    "oracle",
+    "workday",
+    "greenhouse",
+    "lever",
+    "ashby",
+    "smartrecruiters",
+    "icims",
+    "taleo",
+    "dayforce",
+    "modern hire",
+    "modernhire",
+    "hirevue",
+    "jobvite",
+    "applytojob",
+)
+
+
+def _is_ats_vendor_name(company):
+    if not company:
+        return False
+    norm = _normalize_company(company)
+    return any(norm == _normalize_company(vendor) for vendor in ATS_VENDOR_NAMES)
+
+
 def pattern_classify_status(text):
     text_lower = text.lower()
     matched = [status for status, keywords in STATUS_KEYWORDS.items() if any(kw in text_lower for kw in keywords)]
@@ -69,10 +121,99 @@ def pattern_classify_status(text):
     return None, False
 
 
+def _has_status_keyword(text_lower):
+    return any(kw in text_lower for keywords in STATUS_KEYWORDS.values() for kw in keywords)
+
+
+# An explicit receipt/submission confirmation beats generic reminder or
+# marketing language below, unless the email also explicitly says
+# draft / not submitted.
+APPLICATION_RECEIVED_PHRASES = (
+    "application has been received",
+    "application received",
+    "we have received your application",
+    "received your application",
+    "your application has been submitted",
+    "successfully submitted",
+    "thank you for submitting",
+)
+
+# High-precision phrases for a saved-but-unsubmitted application - these
+# never get suggested or auto-created, regardless of company/role signal.
+INCOMPLETE_APPLICATION_PHRASES = (
+    "saved a draft",
+    "saved your draft",
+    "complete and submit your",
+    "continue your application",
+    "complete your application",
+    "finish your application",
+    "application is incomplete",
+    "incomplete application",
+    "not yet submitted",
+    "haven't submitted your application",
+    "reminder to submit your application",
+)
+
+# These always win over the incomplete-application phrases above - real
+# pipeline progress (an assessment/interview step), not a stalled draft,
+# even when the wording also happens to say "complete" something.
+PIPELINE_PROGRESS_OVERRIDE_PHRASES = (
+    "complete your assessment",
+    "hirevue",
+    "virtual job tryout",
+    "interview",
+    "next step",
+)
+
+EXPLICIT_DRAFT_PHRASES = (
+    "saved a draft",
+    "saved your draft",
+    "not yet submitted",
+    "haven't submitted",
+    "application is incomplete",
+    "incomplete application",
+)
+
+
+def is_incomplete_application(text):
+    text_lower = text.lower()
+    if any(p in text_lower for p in PIPELINE_PROGRESS_OVERRIDE_PHRASES):
+        return False
+    if any(p in text_lower for p in APPLICATION_RECEIVED_PHRASES) and not any(
+        p in text_lower for p in EXPLICIT_DRAFT_PHRASES
+    ):
+        return False
+    return any(p in text_lower for p in INCOMPLETE_APPLICATION_PHRASES)
+
+
+# Marketing follow-ups that reference a prior application while actually
+# promoting more jobs - primary purpose is marketing, not a touchpoint.
+MARKETING_FOLLOWUP_PHRASES = (
+    "find your next opportunity",
+    "search jobs",
+    "check out our website for even more jobs",
+    "these great opportunities",
+    "browse more jobs",
+    "recommended jobs for you",
+    "more jobs for you",
+)
+
+
+def is_marketing_followup(text):
+    text_lower = text.lower()
+    if _has_status_keyword(text_lower):
+        return False
+    if any(p in text_lower for p in APPLICATION_RECEIVED_PHRASES):
+        return False
+    return any(p in text_lower for p in MARKETING_FOLLOWUP_PHRASES)
+
+
 # ATS role titles put the requisition id right after the role name, joined by
 # a hyphen ("Universal Banker-26100679", "Teller - Part Time-50199") - that's
-# the one unambiguous signal multi-role-same-company mail can give us.
-REQUISITION_RE = re.compile(r"[-–]\s*(\d{4,})\b")
+# the one unambiguous signal multi-role-same-company mail can give us. The
+# letter-before-hyphen requirement keeps phone numbers (555-1234) and dates
+# (07-12-2027) from being read as requisition ids.
+REQUISITION_RE = re.compile(r"[A-Za-z]\s?[-–]\s*(\d{4,})\b")
 TRAILING_REQUISITION_RE = re.compile(r"(\d{4,})\s*$")
 
 

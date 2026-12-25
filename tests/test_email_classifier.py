@@ -4,8 +4,14 @@ import pytest
 
 import app.email_classifier as email_classifier
 from app.email_classifier import (
+    REQUISITION_RE,
     EmailAnalysis,
+    _is_ats_vendor_name,
+    _match_role,
+    _normalize_company,
     analyze_email,
+    is_incomplete_application,
+    is_marketing_followup,
     is_platform_sender,
     llm_classify_and_match,
     pattern_classify_status,
@@ -97,6 +103,126 @@ def test_pattern_match_application_same_company_no_role_text_stays_ambiguous():
     app, confident = pattern_match_application("Your Citizens interview link is ready", apps)
     assert app is None
     assert confident is False
+
+
+# ---------- requisition extraction false positives ----------
+
+
+def test_requisition_re_ignores_phone_numbers():
+    # "555-1234" shouldn't be read as a requisition id - the hyphen is
+    # preceded by a digit, not a letter.
+    assert REQUISITION_RE.findall("Call us at 555-1234 for questions.") == []
+
+
+def test_requisition_re_ignores_dates():
+    assert REQUISITION_RE.findall("Interview scheduled for 07-12-2027.") == []
+
+
+def test_requisition_re_ignores_footer_addresses():
+    assert REQUISITION_RE.findall("2884 Sand Hill Road, Suite 200, Menlo Park, CA 94025") == []
+
+
+def test_requisition_re_still_matches_role_title_requisitions():
+    assert REQUISITION_RE.findall("Part-Time Universal Banker-26100679") == ["26100679"]
+
+
+def test_match_role_footer_phone_number_does_not_force_no_match():
+    # A footer phone number shouldn't be mistaken for a requisition id that
+    # rules out the one real candidate.
+    apps = [FakeApplication(1, "Acme", role_title="Backend Engineer-1111")]
+    text = "Thanks for applying to Acme. Questions? Call us at 555-1234."
+    app, outcome = _match_role(text, apps)
+    assert outcome == "matched"
+    assert app.id == 1
+
+
+# ---------- is_incomplete_application ----------
+
+
+def test_is_incomplete_application_saved_draft():
+    text = (
+        "We saved a draft of your job application for the job Junior Helpdesk Support. "
+        "We invite you to complete and submit your job application."
+    )
+    assert is_incomplete_application(text) is True
+
+
+def test_is_incomplete_application_not_confused_with_assessment():
+    # "complete" overlaps with draft language, but an assessment/interview
+    # step is real pipeline progress, never incomplete-application noise.
+    text = "Complete your assessment to move forward - this is a HireVue virtual job tryout, the next step in our process."
+    assert is_incomplete_application(text) is False
+
+
+def test_is_incomplete_application_confirmation_overrides_generic_reminder():
+    text = "Your application has been received. Reminder to submit your application if anything else is needed."
+    assert is_incomplete_application(text) is False
+
+
+def test_is_incomplete_application_explicit_draft_wins_over_confirmation_wording():
+    text = "Your application has been received, but it is still incomplete application - not yet submitted."
+    assert is_incomplete_application(text) is True
+
+
+# ---------- is_marketing_followup ----------
+
+
+def test_is_marketing_followup_robert_half_style():
+    text = (
+        "Alex, find your next opportunity with us. Thanks again for applying to the Help Desk/Desktop "
+        "Support Analyst position. Check out our website for even more jobs. Search jobs now."
+    )
+    assert is_marketing_followup(text) is True
+
+
+def test_is_marketing_followup_not_confused_with_real_confirmation():
+    text = "Thank you for applying to Revivn. Your application has been received and we will review it right away."
+    assert is_marketing_followup(text) is False
+
+
+def test_is_marketing_followup_not_confused_with_rejection():
+    text = "Unfortunately, after careful consideration, we will not be moving forward. Find your next opportunity with us."
+    assert is_marketing_followup(text) is False
+
+
+# ---------- ats vendor / company normalization ----------
+
+
+def test_is_ats_vendor_name_oracle():
+    assert _is_ats_vendor_name("Oracle") is True
+
+
+def test_is_ats_vendor_name_with_legal_suffix():
+    assert _is_ats_vendor_name("Oracle Corporation") is True
+
+
+def test_is_ats_vendor_name_modern_hire_variants():
+    assert _is_ats_vendor_name("Modern Hire") is True
+    assert _is_ats_vendor_name("ModernHire") is True
+
+
+def test_is_ats_vendor_name_real_employer_not_flagged():
+    assert _is_ats_vendor_name("Cantor Fitzgerald/BGC") is False
+    assert _is_ats_vendor_name("Goldman Sachs") is False
+
+
+def test_normalize_company_strips_legal_suffix():
+    assert _normalize_company("Robert Half Inc") == _normalize_company("Robert Half")
+
+
+def test_normalize_company_citi_citibank_variant():
+    assert _normalize_company("Citi") == _normalize_company("Citibank")
+
+
+def test_normalize_company_citizens_bank_variant():
+    assert _normalize_company("Citizens") == _normalize_company("Citizens Bank")
+
+
+def test_normalize_company_citi_and_citizens_do_not_collide():
+    # The known-variant handling must not fall back to loose substring
+    # matching - "Citi" is literally a substring of "Citizens" but they are
+    # different companies.
+    assert _normalize_company("Citi") != _normalize_company("Citizens")
 
 
 # ---------- is_platform_sender ----------
