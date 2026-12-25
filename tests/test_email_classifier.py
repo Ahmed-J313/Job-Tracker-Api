@@ -288,6 +288,31 @@ def test_analyze_email_unmatched_status_signal_never_silently_skipped():
     assert result.confident is False
 
 
+def test_analyze_email_contradictory_unrelated_but_status_bearing_goes_to_review():
+    # is_job_related=False + low match confidence normally skips silently,
+    # but a contradictory analysis that also claims a high-confidence status
+    # must never be silently dropped - even noise fields agreeing can't
+    # override a real status signal.
+    email = {"subject": "re: update", "sender": "x@y.com", "snippet": "hmm", "body": "hmm"}
+    apps = [FakeApplication(1, "Acme Corp", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=False,
+        application_id=None,
+        application_match_confidence="low",
+        status="rejected",
+        status_confidence="high",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=True,
+        noise_confidence="high",
+        reason="contradictory analysis - claims unrelated but signals rejection",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+
+
 def test_analyze_email_llm_confidently_unrelated_skips_silently():
     email = {"subject": "Your Amazon order", "sender": "no-reply@amazon.com", "snippet": "shipped", "body": "shipped"}
     apps = [FakeApplication(1, "Acme Corp", status="applied")]

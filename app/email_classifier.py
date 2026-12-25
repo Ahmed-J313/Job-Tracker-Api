@@ -212,7 +212,7 @@ def analyze_email(email, applications):
             application = None
 
     if application is None:
-        if not analysis.is_job_related and analysis.application_match_confidence == "low":
+        if status is None and not analysis.is_job_related and analysis.application_match_confidence == "low":
             return EmailResult(None, None, True, "Not related to any application on file.")
         if analysis.suggest_new_application and analysis.suggested_company:
             return EmailResult(
