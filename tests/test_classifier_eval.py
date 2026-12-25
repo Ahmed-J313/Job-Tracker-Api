@@ -36,6 +36,7 @@ ACTION_TO_KIND = {
     "create_application": "new_application",
     "update_status": "update",
     "skip": "skip",
+    "review": "review",
 }
 
 
