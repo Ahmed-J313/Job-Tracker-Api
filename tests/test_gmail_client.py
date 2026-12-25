@@ -201,3 +201,27 @@ def test_get_message_summary_picks_up_list_unsubscribe_header():
         result = get_message_summary("fake-token", "msg1")
 
     assert result["list_unsubscribe"] == "<mailto:unsub@b.com>"
+
+
+def test_get_message_summary_header_lookup_is_case_insensitive():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "threadId": "thread-123",
+        "snippet": "hi there",
+        "payload": {
+            "headers": [
+                {"name": "subject", "value": "Hello"},
+                {"name": "FROM", "value": "a@b.com"},
+                {"name": "list-unsubscribe", "value": "<mailto:unsub@b.com>"},
+            ],
+            "mimeType": "text/plain",
+            "body": {"data": _b64("the body content")},
+        },
+    }
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp):
+        result = get_message_summary("fake-token", "msg1")
+
+    assert result["subject"] == "Hello"
+    assert result["sender"] == "a@b.com"
+    assert result["list_unsubscribe"] == "<mailto:unsub@b.com>"

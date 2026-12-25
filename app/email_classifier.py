@@ -104,6 +104,8 @@ class EmailAnalysis(BaseModel):
     suggest_new_application: bool
     suggested_company: Optional[str]
     suggested_role: Optional[str]
+    is_noise: bool
+    noise_confidence: Literal["high", "medium", "low"]
     reason: str
 
 
@@ -150,6 +152,8 @@ Status changes only ever move forward: applied -> interviewing -> offer OR rejec
 
 If this doesn't match any application on file, decide separately whether it represents a real hiring-process touchpoint with a specific employer not on file - an application confirmation, an interview invite or scheduled interview, a rejection, an offer, or an employer-hosted event/info session the person registered for - as opposed to something that isn't tied to a specific employer's hiring process (a job platform/board notification, a newsletter, a job alert digest, or recruiter cold outreach).
 
+Separately, judge whether this email itself is noise: a newsletter, a job-alert digest, a job platform/board notification, generic recruiting marketing, or recruiter cold outreach. An application confirmation, interview, assessment, rejection, offer, a specific employer's event/info session, or mail you're genuinely unsure about is never noise - only mark it noise when you're confident it's one of those categories and nothing else.
+
 Respond with:
 - is_job_related: true only if this is clearly about one of these applications or the person's job search
 - application_id: the id of the matching application, or null if unclear or unrelated
@@ -159,6 +163,8 @@ Respond with:
 - suggest_new_application: true only if application_id is null AND this is a real hiring-process touchpoint with a specific employer not on file (application confirmation, interview, rejection, offer, or a hiring event/info session) - false for job platforms/boards, newsletters, job alerts, or recruiter cold outreach
 - suggested_company: if suggest_new_application is true, the employer's name, otherwise null
 - suggested_role: if suggest_new_application is true, your best guess at the role/title mentioned, or "Unknown" if it's not stated - otherwise null
+- is_noise: true only if this is a newsletter, job-alert digest, job platform/board notification, generic recruiting marketing, or recruiter cold outreach - never true for a confirmation, interview, assessment, rejection, offer, a specific employer's event, or anything you're genuinely unsure about
+- noise_confidence: how confident you are in that is_noise judgment
 - reason: one sentence explaining your reasoning"""
 
     try:
@@ -217,11 +223,11 @@ def analyze_email(email, applications):
                 suggested_company=analysis.suggested_company,
                 suggested_role=analysis.suggested_role or "Unknown",
             )
-        if analysis.application_match_confidence == "low":
-            # The prompt only sets suggest_new_application=False here for a job
-            # platform/board notification, a newsletter, a job alert digest, or
-            # recruiter cold outreach - never for genuine uncertainty - so this
-            # is confidently noise, not something that needs a human look.
+        if status is None and analysis.is_noise and analysis.noise_confidence == "high":
+            # Explicit noise signal, not inferred from match confidence - low
+            # application-match confidence alone can also mean genuine
+            # uncertainty about a real email, and silently skipping that could
+            # drop a rejection or interview update nobody ever sees.
             return EmailResult(None, None, True, analysis.reason)
         return EmailResult(None, None, False, analysis.reason)
 

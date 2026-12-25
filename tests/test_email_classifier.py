@@ -141,6 +141,8 @@ def test_analyze_email_interview_invite_from_untracked_employer_suggests_creatio
         suggest_new_application=True,
         suggested_company="Elevate New York",
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="employer-hosted info session the person registered for, not on file",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -179,6 +181,8 @@ def test_analyze_email_escalates_to_llm_when_ambiguous():
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="mentions interview",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -200,6 +204,8 @@ def test_analyze_email_confident_match_no_status_change_is_skipped_not_reviewed(
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="confirms receipt, no status signal",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -209,12 +215,9 @@ def test_analyze_email_confident_match_no_status_change_is_skipped_not_reviewed(
     assert result.status is None
 
 
-def test_analyze_email_unmatched_low_confidence_no_new_app_skips_silently():
-    # The prompt only sets suggest_new_application=False here for a job
-    # platform/board notification, a newsletter, a job alert digest, or
-    # recruiter cold outreach - never for genuine uncertainty - so this
-    # combination is confidently noise, not review. Matches what Haiku
-    # actually returns for marketing mail like a careers newsletter.
+def test_analyze_email_unmatched_high_confidence_noise_skips_silently():
+    # Explicit, high-confidence noise signal - matches what Haiku actually
+    # returns for marketing mail like a careers newsletter.
     email = {"subject": "re: update", "sender": "x@y.com", "snippet": "hmm", "body": "hmm"}
     apps = [FakeApplication(1, "Acme Corp", status="applied")]
     fake_analysis = EmailAnalysis(
@@ -226,6 +229,8 @@ def test_analyze_email_unmatched_low_confidence_no_new_app_skips_silently():
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=True,
+        noise_confidence="high",
         reason="generic career newsletter, not tied to a specific application",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -233,6 +238,54 @@ def test_analyze_email_unmatched_low_confidence_no_new_app_skips_silently():
     assert result.confident is True
     assert result.application_id is None
     assert result.status is None
+
+
+def test_analyze_email_unmatched_uncertain_not_noise_goes_to_review():
+    # Low match confidence and no new-app suggestion isn't automatically
+    # noise - the model has to actually say so, with high confidence, or
+    # this is genuine uncertainty about a real email and needs a human look.
+    email = {"subject": "re: update", "sender": "x@y.com", "snippet": "hmm", "body": "hmm"}
+    apps = [FakeApplication(1, "Acme Corp", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="low",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
+        reason="not sure what this is about",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+
+
+def test_analyze_email_unmatched_status_signal_never_silently_skipped():
+    # Even if the model also flags this as high-confidence noise, a real
+    # status signal (rejection, interview, etc.) must never be silently
+    # dropped just because the application match itself is unclear.
+    email = {"subject": "Status update", "sender": "x@y.com", "snippet": "hmm", "body": "hmm"}
+    apps = [FakeApplication(1, "Acme Corp", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="rejected",
+        status_confidence="high",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=True,
+        noise_confidence="high",
+        reason="looks like noise but actually signals a rejection",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
 
 
 def test_analyze_email_llm_confidently_unrelated_skips_silently():
@@ -247,6 +300,8 @@ def test_analyze_email_llm_confidently_unrelated_skips_silently():
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="unrelated receipt",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -268,6 +323,8 @@ def test_analyze_email_new_application_confirmation_suggests_creation():
         suggest_new_application=True,
         suggested_company="Stripe",
         suggested_role="Software Engineer, New Grad",
+        is_noise=False,
+        noise_confidence="low",
         reason="confirms a new application to Stripe, not on file",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -290,6 +347,8 @@ def test_analyze_email_new_application_confirmation_defaults_unknown_role():
         suggest_new_application=True,
         suggested_company="Noom",
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="confirms a new application to Noom, role not stated",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -318,6 +377,8 @@ def test_analyze_email_medium_match_confidence_goes_to_review_not_auto_update():
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="probably Acme Corp but not fully sure",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -338,6 +399,8 @@ def test_analyze_email_medium_status_confidence_goes_to_review_not_auto_update()
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="sounds like an interview but wording is vague",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -357,6 +420,8 @@ def test_analyze_email_high_confidence_both_auto_updates():
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="clear match and clear signal",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -378,6 +443,8 @@ def test_analyze_email_rejects_hallucinated_application_id():
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="hallucinated",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
@@ -405,6 +472,8 @@ def test_llm_classify_and_match_calls_anthropic(monkeypatch):
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
         reason="x",
     )
     mock_response = MagicMock(parsed_output=fake_parsed)

@@ -173,13 +173,16 @@ def get_message_summary(access_token, message_id):
     resp.raise_for_status()
     data = resp.json()
     payload = data.get("payload", {})
-    headers = {h["name"]: h["value"] for h in payload.get("headers", [])}
+    # Header field names are case-insensitive per RFC 2822 - Gmail passes
+    # through whatever casing the sender used, so List-Unsubscribe can show
+    # up as list-unsubscribe, LIST-UNSUBSCRIBE, etc.
+    headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
     return {
         "id": message_id,
         "thread_id": data.get("threadId"),
-        "subject": headers.get("Subject", ""),
-        "sender": headers.get("From", ""),
+        "subject": headers.get("subject", ""),
+        "sender": headers.get("from", ""),
         "snippet": data.get("snippet", ""),
         "body": extract_body_text(payload),
-        "list_unsubscribe": headers.get("List-Unsubscribe"),
+        "list_unsubscribe": headers.get("list-unsubscribe"),
     }
