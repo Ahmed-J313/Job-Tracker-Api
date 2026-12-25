@@ -1208,6 +1208,31 @@ def test_llm_classify_and_match_calls_anthropic(monkeypatch):
     assert result == fake_parsed
 
 
+def test_llm_classify_and_match_pins_temperature_to_zero(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    fake_parsed = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        reason="x",
+    )
+    mock_response = MagicMock(parsed_output=fake_parsed)
+    with patch("anthropic.Anthropic") as MockClient:
+        MockClient.return_value.messages.parse.return_value = mock_response
+        llm_classify_and_match("subj", "sender", "snippet", [])
+        call_kwargs = MockClient.return_value.messages.parse.call_args.kwargs
+    assert call_kwargs["extra_body"] == {"temperature": 0}
+
+
 def test_llm_classify_and_match_returns_none_on_api_error(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     with patch("anthropic.Anthropic") as MockClient:

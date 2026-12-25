@@ -367,6 +367,9 @@ Respond with:
         response = client.messages.parse(
             model=CLAUDE_MODEL,
             max_tokens=300,
+            # This SDK version's messages.parse() doesn't expose temperature
+            # as a typed param - extra_body merges it into the raw request.
+            extra_body={"temperature": 0},
             messages=[{"role": "user", "content": prompt}],
             output_format=EmailAnalysis,
         )
