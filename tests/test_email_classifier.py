@@ -189,6 +189,27 @@ def test_analyze_email_confident_pattern_match_skips_llm():
     assert result.status == "interviewing"
 
 
+def test_analyze_email_role_narrowing_searches_body_not_just_subject_and_snippet():
+    # The requisition only appears in the body - subject/snippet alone
+    # wouldn't narrow between the two same-company roles.
+    email = {
+        "subject": "Citizens next steps",
+        "sender": "noreply@mail.modernhire.com",
+        "snippet": "We'd like to schedule an interview with you.",
+        "body": "This is regarding your application for Citizens Teller - Part Time-50038.",
+    }
+    apps = [
+        FakeApplication(1, "Citizens", role_title="Citizens Teller - Part Time-50199", status="applied"),
+        FakeApplication(2, "Citizens", role_title="Citizens Teller - Part Time-50038", status="applied"),
+    ]
+    with patch("app.email_classifier.llm_classify_and_match") as mock_llm:
+        result = analyze_email(email, apps)
+    mock_llm.assert_not_called()
+    assert result.confident is True
+    assert result.application_id == 2
+    assert result.status == "interviewing"
+
+
 def test_analyze_email_escalates_to_llm_when_ambiguous():
     email = {"subject": "Following up", "sender": "someone@example.com", "snippet": "just checking in", "body": "just checking in"}
     apps = [FakeApplication(1, "Acme Corp", status="applied")]
