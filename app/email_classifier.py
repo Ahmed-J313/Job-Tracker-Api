@@ -228,14 +228,31 @@ Respond with:
         return None
 
 
+def _is_contradictory_noise(analysis, status):
+    # High-confidence noise should never also carry a real status signal -
+    # if it does, trust neither claim blindly (don't write the status, but
+    # don't silently skip it either, since narrowing to a single thread-
+    # linked candidate can't tell real noise from a real update).
+    return status is not None and analysis.is_noise and analysis.noise_confidence == "high"
+
+
+def _is_reapplication_after_terminal(application, status):
+    # A fresh "applied" signal hitting a role that's already offer/rejected
+    # looks like someone reapplied, not a status update - reopening a closed
+    # record silently would be wrong, so this always needs a human/new-app
+    # decision instead.
+    return status == "applied" and application.status in ("offer", "rejected")
+
+
 def analyze_email(email, applications):
     if is_platform_sender(email["sender"]):
         return EmailResult(None, None, True, "Job platform notification, not an employer email.")
 
     text = f"{email['subject']} {email['snippet']}"
+    match_text = f"{email['subject']} {email['snippet']} {email.get('body', '')}"
 
     status, status_confident = pattern_classify_status(text)
-    application, match_confident = pattern_match_application(text, applications)
+    application, match_confident = pattern_match_application(match_text, applications)
 
     if status_confident and match_confident:
         return EmailResult(application.id, status, True, "Matched by company name and status keywords.")
@@ -263,6 +280,24 @@ def analyze_email(email, applications):
         if status is None and not analysis.is_job_related and analysis.application_match_confidence == "low":
             return EmailResult(None, None, True, "Not related to any application on file.")
         if analysis.suggest_new_application and analysis.suggested_company:
+            # Dedupe before create - same company alone isn't enough to call
+            # this an update: same role/requisition is an update, a clearly
+            # different role is a separate application, an unstated role
+            # with several candidates needs a human, and a role that's
+            # already closed out never gets silently reopened.
+            same_company = [a for a in applications if _normalize(a.company) == _normalize(analysis.suggested_company)]
+            if same_company:
+                matched_app, outcome = _match_role(match_text, same_company)
+                if outcome == "ambiguous" or (outcome == "matched" and _is_contradictory_noise(analysis, status)):
+                    return EmailResult(None, None, False, analysis.reason)
+                if outcome == "matched" and not _is_reapplication_after_terminal(matched_app, status):
+                    if status is None:
+                        return EmailResult(
+                            matched_app.id, None, True, "Matched to an application, but no status change was signaled."
+                        )
+                    return EmailResult(matched_app.id, status, True, analysis.reason)
+                # "no_match", or "matched" but reapplying after a terminal
+                # status - either way this is its own thing, not an update.
             return EmailResult(
                 None,
                 None,
@@ -278,6 +313,20 @@ def analyze_email(email, applications):
             # drop a rejection or interview update nobody ever sees.
             return EmailResult(None, None, True, analysis.reason)
         return EmailResult(None, None, False, analysis.reason)
+
+    if _is_contradictory_noise(analysis, status):
+        return EmailResult(None, None, False, analysis.reason)
+
+    if _is_reapplication_after_terminal(application, status):
+        return EmailResult(
+            None,
+            None,
+            False,
+            f"{application.company} application is already {application.status}, but this looks like a fresh "
+            "application-received confirmation - treating it as a possible reapplication rather than reopening it.",
+            suggested_company=application.company,
+            suggested_role=application.role_title,
+        )
 
     if status is None:
         return EmailResult(application.id, None, True, "Matched to an application, but no status change was signaled.")

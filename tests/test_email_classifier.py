@@ -356,6 +356,285 @@ def test_analyze_email_llm_confidently_unrelated_skips_silently():
     assert result.status is None
 
 
+# ---------- dedupe audit: same company is not enough ----------
+
+
+def test_analyze_email_dedupe_same_requisition_updates_existing():
+    # Rule a: same company + same requisition -> update, never duplicate.
+    email = {
+        "subject": "Thank you for applying!",
+        "sender": "acme@workday.com",
+        "snippet": "applied",
+        "body": "Your application for Backend Engineer-1111 has been received.",
+    }
+    apps = [FakeApplication(1, "Acme", role_title="Backend Engineer-1111", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Backend Engineer-1111",
+        is_noise=False,
+        noise_confidence="low",
+        reason="confirmation for Acme req 1111",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.application_id == 1
+    assert result.confident is True
+    assert result.suggested_company is None
+
+
+def test_analyze_email_dedupe_different_requisition_suggests_new_application():
+    # Rule b: same company + clearly different requisition -> new
+    # application suggestion, not an update to the existing role.
+    email = {
+        "subject": "Thank you for applying!",
+        "sender": "acme@workday.com",
+        "snippet": "applied",
+        "body": "Your application for Frontend Engineer-2222 has been received.",
+    }
+    apps = [FakeApplication(1, "Acme", role_title="Backend Engineer-1111", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Frontend Engineer-2222",
+        is_noise=False,
+        noise_confidence="low",
+        reason="confirmation for a different Acme role, req 2222",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.suggested_company == "Acme"
+    assert result.suggested_role == "Frontend Engineer-2222"
+
+
+def test_analyze_email_dedupe_unknown_role_single_existing_updates_it():
+    # Rule c: same company + unknown role + exactly one existing -> update
+    # that one.
+    email = {
+        "subject": "Thank you for your interest!",
+        "sender": "citi@myworkday.com",
+        "snippet": "applied",
+        "body": "applied",
+    }
+    apps = [FakeApplication(1, "Citi", role_title="Universal Banker", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="rejected",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Citi",
+        suggested_role="Universal Banker",
+        is_noise=False,
+        noise_confidence="low",
+        reason="rejection for Citi, but matched as a new application by mistake",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.application_id == 1
+    assert result.status == "rejected"
+    assert result.confident is True
+    assert result.suggested_company is None
+
+
+def test_analyze_email_dedupe_unknown_role_multiple_existing_goes_to_review():
+    # Rule d: same company + unknown role + multiple existing -> review
+    # with candidates, never pick the first.
+    email = {
+        "subject": "Thank you for your interest!",
+        "sender": "citi@myworkday.com",
+        "snippet": "applied",
+        "body": "applied",
+    }
+    apps = [
+        FakeApplication(1, "Citi", role_title="Universal Banker", status="applied"),
+        FakeApplication(2, "Citi", role_title="Teller", status="applied"),
+    ]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Citi",
+        suggested_role="Unknown",
+        is_noise=False,
+        noise_confidence="low",
+        reason="confirmation for Citi, role unclear",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.suggested_company is None
+
+
+def test_analyze_email_dedupe_terminal_existing_different_role_suggests_new_application():
+    # Rule e: existing is offer/rejected + confirmation for a different
+    # role -> a separate application, not a touch to the closed-out one.
+    email = {
+        "subject": "Thank you for applying!",
+        "sender": "acme@workday.com",
+        "snippet": "applied",
+        "body": "Your application for Frontend Engineer-2222 has been received.",
+    }
+    apps = [FakeApplication(1, "Acme", role_title="Backend Engineer-1111", status="rejected")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Frontend Engineer-2222",
+        is_noise=False,
+        noise_confidence="low",
+        reason="confirmation for a new Acme role, req 2222",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.suggested_company == "Acme"
+    assert result.suggested_role == "Frontend Engineer-2222"
+
+
+def test_analyze_email_dedupe_same_role_reapplication_after_terminal_suggests_new():
+    # Rule f: same role, reapplying after a terminal status -> treated as
+    # its own thing, never silently reopened.
+    email = {
+        "subject": "Thank you for applying!",
+        "sender": "acme@workday.com",
+        "snippet": "applied",
+        "body": "Your application for Backend Engineer-1111 has been received.",
+    }
+    apps = [FakeApplication(1, "Acme", role_title="Backend Engineer-1111", status="rejected")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Backend Engineer-1111",
+        is_noise=False,
+        noise_confidence="low",
+        reason="fresh confirmation for the same req, already rejected on file",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.suggested_company == "Acme"
+
+
+def test_analyze_email_matched_application_reapplication_after_terminal_goes_to_review():
+    # Rule f, via the normal (non-dedupe) match path: pattern-matched
+    # straight to a terminal application, LLM signals a fresh "applied" -
+    # must never silently flip a rejected/offer record back to applied.
+    email = {
+        "subject": "Acme Corp application received",
+        "sender": "hr@acme.com",
+        "snippet": "Thanks for applying again",
+        "body": "Thanks for applying again to Acme Corp.",
+    }
+    apps = [FakeApplication(1, "Acme Corp", status="rejected")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=False,
+        noise_confidence="low",
+        reason="confirms the application was received",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.suggested_company == "Acme Corp"
+
+
+def test_analyze_email_matched_application_contradictory_noise_goes_to_review():
+    # Guards the thread-narrowing scenario: narrowing to a single
+    # thread-linked candidate can make the match confident even when the
+    # email is actually noise - a contradictory high-confidence noise +
+    # status combo must go to review, never a blind status write.
+    email = {
+        "subject": "Acme Corp newsletter",
+        "sender": "hr@acme.com",
+        "snippet": "some update",
+        "body": "some update",
+    }
+    apps = [FakeApplication(1, "Acme Corp", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status="rejected",
+        status_confidence="high",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        is_noise=True,
+        noise_confidence="high",
+        reason="contradictory - flagged as noise but also signals rejection",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+
+
+def test_analyze_email_dedupe_matched_contradictory_noise_goes_to_review():
+    # Same guard, via the dedupe/suggest_new_application path.
+    email = {
+        "subject": "Thank you for applying!",
+        "sender": "acme@workday.com",
+        "snippet": "applied",
+        "body": "Your application for Backend Engineer-1111 has been received.",
+    }
+    apps = [FakeApplication(1, "Acme", role_title="Backend Engineer-1111", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="rejected",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Backend Engineer-1111",
+        is_noise=True,
+        noise_confidence="high",
+        reason="contradictory - flagged as noise but also signals rejection",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.suggested_company is None
+
+
 def test_analyze_email_new_application_confirmation_suggests_creation():
     email = {"subject": "Thanks for applying to Stripe!", "sender": "no-reply@stripe.com", "snippet": "received", "body": "received"}
     apps = [FakeApplication(1, "Acme Corp", status="applied")]
