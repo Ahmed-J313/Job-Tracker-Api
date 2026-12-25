@@ -10,18 +10,49 @@ Seeded with 5 anonymized examples covering the main buckets (rejection,
 interview invite, platform noise, new-application confirmation, ambiguous
 newsletter). Ahmed will add ~45 more pulled from his real inbox - just append
 to EVAL_CASES, each one runs as its own pass/fail test case.
+
+There's a second, larger set below (test_classifier_eval_real_mail) that loads
+tests/eval_cases.json - real, anonymized mail Ahmed pulled from his own inbox.
+That file is local-only (gitignored, never committed), so this test is skipped
+with an empty parameter set whenever it's absent - CI stays green without it.
 """
 
+import json
 import os
+from pathlib import Path
 
 import pytest
 
-from app.email_classifier import analyze_email
+from app.email_classifier import _normalize, analyze_email
 
 requires_anthropic_key = pytest.mark.skipif(
     not os.environ.get("ANTHROPIC_API_KEY"),
     reason="eval harness calls the real Anthropic API - set ANTHROPIC_API_KEY to run it",
 )
+
+REAL_MAIL_CASES_PATH = Path(__file__).parent / "eval_cases.json"
+
+ACTION_TO_KIND = {
+    "create_application": "new_application",
+    "update_status": "update",
+    "skip": "skip",
+}
+
+
+def _load_real_mail_cases():
+    if not REAL_MAIL_CASES_PATH.exists():
+        return []
+    return json.loads(REAL_MAIL_CASES_PATH.read_text(encoding="utf-8"))["cases"]
+
+
+def _company_matches(a, b):
+    if not a or not b:
+        return False
+    norm_a, norm_b = _normalize(a), _normalize(b)
+    return norm_a in norm_b or norm_b in norm_a
+
+
+REAL_MAIL_CASES = _load_real_mail_cases()
 
 
 class EvalApplication:
@@ -146,4 +177,49 @@ def test_classifier_eval(case):
     if case["expected_application"] is not None:
         assert result.application_id == case["expected_application"]
     if case["expected_status"] is not None:
+        assert result.status == case["expected_status"]
+
+
+def _real_mail_case_id(case, index):
+    label = case.get("expected_company") or case["expected_action"]
+    return f"{index:02d}_{case['expected_action']}_{label}"
+
+
+@requires_anthropic_key
+@pytest.mark.parametrize(
+    "case",
+    REAL_MAIL_CASES,
+    ids=[_real_mail_case_id(c, i) for i, c in enumerate(REAL_MAIL_CASES)],
+)
+def test_classifier_eval_real_mail(case):
+    email = {
+        "subject": case["subject"],
+        "sender": case["sender"],
+        "snippet": case["body"][:200],
+        "body": case["body"],
+    }
+    applications = [
+        EvalApplication(i + 1, a["company"], a.get("role", ""), a["status"])
+        for i, a in enumerate(case["applications_on_file"])
+    ]
+
+    result = analyze_email(email, applications)
+    actual_kind = _actual_kind(result)
+    expected_kind = ACTION_TO_KIND[case["expected_action"]]
+
+    assert actual_kind == expected_kind, (
+        f"expected action={case['expected_action']!r}, got {actual_kind!r} (reason: {result.reason!r})"
+    )
+
+    if case["expected_action"] == "create_application":
+        assert _company_matches(result.suggested_company, case["expected_company"]), (
+            f"expected company={case['expected_company']!r}, got {result.suggested_company!r}"
+        )
+
+    if case["expected_action"] == "update_status":
+        matched = next((a for a in applications if a.id == result.application_id), None)
+        assert matched is not None and _company_matches(matched.company, case["expected_company"]), (
+            f"expected company={case['expected_company']!r}, "
+            f"got {matched.company if matched else None!r}"
+        )
         assert result.status == case["expected_status"]
