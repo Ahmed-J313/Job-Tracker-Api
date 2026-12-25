@@ -31,6 +31,9 @@ class ProcessedEmail(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
     gmail_message_id = db.Column(db.String(64), nullable=False)
     thread_id = db.Column(db.String(64), nullable=True)
+    application_id = db.Column(
+        db.Integer, db.ForeignKey("application.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     processed_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     __table_args__ = (

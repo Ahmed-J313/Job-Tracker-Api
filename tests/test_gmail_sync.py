@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import text
 
 from app import db as _db
 from app.crypto import encrypt_token
@@ -340,6 +341,31 @@ def test_create_application_from_review_item(client, app, user, auth_headers):
         assert len(apps) == 1
 
 
+def test_create_application_from_review_item_backfills_processed_email(client, app, user, auth_headers):
+    with app.app_context():
+        _db.session.add(ProcessedEmail(user_id=user, gmail_message_id="m1", thread_id="thread-stripe"))
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            subject="Thanks for applying to Stripe!",
+            reason="confirms a new application, not on file",
+            kind="new_application",
+            suggested_company="Stripe",
+            suggested_role="Software Engineer, New Grad",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        item_id = item.id
+
+    resp = client.post(f"/api/gmail/review-items/{item_id}/create-application", headers=auth_headers)
+    assert resp.status_code == 201
+    app_id = resp.get_json()["application"]["id"]
+
+    with app.app_context():
+        pe = ProcessedEmail.query.filter_by(gmail_message_id="m1").first()
+        assert pe.application_id == app_id
+
+
 def test_create_application_falls_back_to_unknown_role(client, app, user, auth_headers):
     with app.app_context():
         item = EmailReviewItem(
@@ -452,6 +478,157 @@ def test_sync_persists_thread_id(client, app, gmail_connected_user, auth_headers
         assert pe.thread_id == "thread-abc"
 
 
+def test_sync_persists_application_id_on_processed_email_for_confident_match(
+    client, app, gmail_connected_user, auth_headers
+):
+    with app.app_context():
+        appn = Application(user_id=gmail_connected_user, company="Acme Corp", role_title="Engineer", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "thread_id": "thread-abc",
+            "subject": "Acme Corp interview",
+            "sender": "hr@acme.com",
+            "snippet": "interview",
+            "body": "interview",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(application_id=app_id, status="interviewing", confident=True, reason="clear"),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        pe = ProcessedEmail.query.filter_by(gmail_message_id="msg1").first()
+        assert pe.application_id == app_id
+
+
+def test_sync_does_not_persist_application_id_when_not_confident(
+    client, app, gmail_connected_user, auth_headers
+):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "thread_id": "thread-abc",
+            "subject": "Random",
+            "sender": "x@y.com",
+            "snippet": "ambiguous",
+            "body": "ambiguous",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(application_id=None, status=None, confident=False, reason="unsure"),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        pe = ProcessedEmail.query.filter_by(gmail_message_id="msg1").first()
+        assert pe.application_id is None
+
+
+def test_sync_narrows_to_thread_linked_application_on_next_email_same_thread(
+    client, app, gmail_connected_user, auth_headers
+):
+    with app.app_context():
+        appn1 = Application(user_id=gmail_connected_user, company="Citizens", role_title="Teller-50199", status="applied")
+        appn2 = Application(user_id=gmail_connected_user, company="Citizens", role_title="Teller-50038", status="applied")
+        _db.session.add_all([appn1, appn2])
+        _db.session.commit()
+        app1_id = appn1.id
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "thread_id": "thread-citizens",
+            "subject": "Citizens confirmation",
+            "sender": "citizens@myworkday.com",
+            "snippet": "received",
+            "body": "received",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(application_id=app1_id, status=None, confident=True, reason="matched"),
+    ):
+        resp1 = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp1.status_code == 200
+
+    # Capture ids at call time, while the request's session is still bound -
+    # the Application objects passed in are detached once the request ends,
+    # so reading .id off them afterward would raise DetachedInstanceError.
+    captured_ids = []
+
+    def _fake_analyze(email, apps):
+        captured_ids.append([a.id for a in apps])
+        return EmailResult(application_id=app1_id, status="interviewing", confident=True, reason="matched")
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg2"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg2",
+            "thread_id": "thread-citizens",
+            "subject": "Citizens interview",
+            "sender": "noreply@mail.modernhire.com",
+            "snippet": "interview",
+            "body": "interview",
+        },
+    ), patch("app.gmail.analyze_email", side_effect=_fake_analyze):
+        resp2 = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp2.status_code == 200
+
+    assert captured_ids == [[app1_id]]
+
+
+def test_sync_passes_full_applications_when_thread_not_linked(
+    client, app, gmail_connected_user, auth_headers
+):
+    with app.app_context():
+        appn1 = Application(user_id=gmail_connected_user, company="Acme", role_title="Engineer", status="applied")
+        appn2 = Application(user_id=gmail_connected_user, company="Globex", role_title="PM", status="applied")
+        _db.session.add_all([appn1, appn2])
+        _db.session.commit()
+
+    captured_counts = []
+
+    def _fake_analyze(email, apps):
+        captured_counts.append(len(apps))
+        return EmailResult(application_id=None, status=None, confident=False, reason="unsure")
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "thread_id": "thread-new",
+            "subject": "Update",
+            "sender": "hr@acme.com",
+            "snippet": "update",
+            "body": "update",
+        },
+    ), patch("app.gmail.analyze_email", side_effect=_fake_analyze):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp.status_code == 200
+
+    assert captured_counts == [2]
+
+
 def test_sync_sets_sync_updated_at_on_status_update(client, app, gmail_connected_user, auth_headers):
     with app.app_context():
         appn = Application(user_id=gmail_connected_user, company="Acme Corp", role_title="Engineer", status="applied")
@@ -557,6 +734,41 @@ def test_bulk_create_applications_mixed_valid_and_invalid_ids(client, app, user,
         assert _db.session.get(EmailReviewItem, ambiguous_id).resolution is None
 
 
+def test_bulk_create_applications_backfills_processed_email(client, app, user, auth_headers):
+    with app.app_context():
+        _db.session.add_all(
+            [
+                ProcessedEmail(user_id=user, gmail_message_id="m1", thread_id="thread-stripe"),
+                ProcessedEmail(user_id=user, gmail_message_id="m2", thread_id="thread-noom"),
+            ]
+        )
+        good1 = EmailReviewItem(
+            user_id=user, gmail_message_id="m1", reason="new app", kind="new_application",
+            suggested_company="Stripe", suggested_role="SWE",
+        )
+        good2 = EmailReviewItem(
+            user_id=user, gmail_message_id="m2", reason="new app", kind="new_application",
+            suggested_company="Noom", suggested_role="Backend Engineer",
+        )
+        _db.session.add_all([good1, good2])
+        _db.session.commit()
+        good1_id, good2_id = good1.id, good2.id
+
+    resp = client.post(
+        "/api/gmail/review-items/bulk-create-applications",
+        headers=auth_headers,
+        json={"item_ids": [good1_id, good2_id]},
+    )
+    assert resp.status_code == 200
+
+    with app.app_context():
+        apps_by_company = {a.company: a.id for a in Application.query.filter_by(user_id=user).all()}
+        pe1 = ProcessedEmail.query.filter_by(gmail_message_id="m1").first()
+        pe2 = ProcessedEmail.query.filter_by(gmail_message_id="m2").first()
+        assert pe1.application_id == apps_by_company["Stripe"]
+        assert pe2.application_id == apps_by_company["Noom"]
+
+
 def test_bulk_create_applications_cannot_touch_other_users_items(client, app, user, other_auth_headers):
     with app.app_context():
         item = EmailReviewItem(
@@ -591,3 +803,27 @@ def test_bulk_create_applications_requires_item_ids(client, auth_headers):
         "/api/gmail/review-items/bulk-create-applications", headers=auth_headers, json={}
     )
     assert resp.status_code == 400
+
+
+# ---------- processed_email.application_id FK behavior ----------
+
+
+def test_deleting_application_sets_processed_email_application_id_null(app, user):
+    with app.app_context():
+        _db.session.execute(text("PRAGMA foreign_keys=ON"))
+
+        appn = Application(user_id=user, company="Acme", role_title="Engineer", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+
+        pe = ProcessedEmail(user_id=user, gmail_message_id="m1", application_id=app_id)
+        _db.session.add(pe)
+        _db.session.commit()
+        pe_id = pe.id
+
+        _db.session.delete(appn)
+        _db.session.commit()
+
+        refreshed = _db.session.get(ProcessedEmail, pe_id)
+        assert refreshed.application_id is None

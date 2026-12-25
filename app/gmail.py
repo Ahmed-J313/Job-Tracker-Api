@@ -205,9 +205,32 @@ def sync():
             skipped += 1
             continue
 
-        result = analyze_email(email, applications)
+        thread_id = email.get("thread_id")
+        candidate_applications = applications
+        if thread_id:
+            # Thread id first - a rejection or interview invite usually
+            # replies in the same thread as the original confirmation, so if
+            # this thread already resolved to an application, narrow to just
+            # that one instead of leaving company+role to disambiguate.
+            linked = (
+                ProcessedEmail.query.filter_by(user_id=user.id, thread_id=thread_id)
+                .filter(ProcessedEmail.application_id.isnot(None))
+                .first()
+            )
+            if linked:
+                matched = next((a for a in applications if a.id == linked.application_id), None)
+                if matched:
+                    candidate_applications = [matched]
+
+        result = analyze_email(email, candidate_applications)
+        resolved_application_id = result.application_id if (result.confident and result.application_id) else None
         db.session.add(
-            ProcessedEmail(user_id=user.id, gmail_message_id=message_id, thread_id=email.get("thread_id"))
+            ProcessedEmail(
+                user_id=user.id,
+                gmail_message_id=message_id,
+                thread_id=thread_id,
+                application_id=resolved_application_id,
+            )
         )
 
         if result.confident and result.application_id and result.status:
@@ -310,6 +333,15 @@ def create_application_from_review_item(item_id):
         status="applied",
     )
     db.session.add(application)
+    db.session.flush()  # populate application.id for the backfill below
+
+    # Backfill so thread-id matching can find this application for any later
+    # reply in the same thread (rejection, interview invite, etc.) instead
+    # of leaving company+role to disambiguate all over again.
+    ProcessedEmail.query.filter_by(user_id=_current_user_id(), gmail_message_id=item.gmail_message_id).update(
+        {"application_id": application.id}
+    )
+
     item.resolution = "resolved"
     item.resolved_at = datetime.utcnow()
     db.session.commit()
@@ -341,14 +373,19 @@ def bulk_create_applications_from_review_items():
             skipped_ids.append(item_id)
             continue
 
-        db.session.add(
-            Application(
-                user_id=user_id,
-                company=item.suggested_company,
-                role_title=item.suggested_role or "Unknown",
-                status="applied",
-            )
+        application = Application(
+            user_id=user_id,
+            company=item.suggested_company,
+            role_title=item.suggested_role or "Unknown",
+            status="applied",
         )
+        db.session.add(application)
+        db.session.flush()  # populate application.id for the backfill below
+
+        ProcessedEmail.query.filter_by(user_id=user_id, gmail_message_id=item.gmail_message_id).update(
+            {"application_id": application.id}
+        )
+
         item.resolution = "resolved"
         item.resolved_at = datetime.utcnow()
         created += 1
