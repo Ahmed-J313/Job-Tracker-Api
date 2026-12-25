@@ -211,18 +211,47 @@ def sync():
             # Thread id first - a rejection or interview invite usually
             # replies in the same thread as the original confirmation, so if
             # this thread already resolved to an application, narrow to just
-            # that one instead of leaving company+role to disambiguate.
-            linked = (
-                ProcessedEmail.query.filter_by(user_id=user.id, thread_id=thread_id)
+            # that one instead of leaving company+role to disambiguate. If
+            # the thread somehow links to more than one distinct
+            # application, don't guess which one with an arbitrary pick -
+            # fall back to the full candidate list.
+            linked_ids = {
+                row.application_id
+                for row in ProcessedEmail.query.filter_by(user_id=user.id, thread_id=thread_id)
                 .filter(ProcessedEmail.application_id.isnot(None))
-                .first()
-            )
-            if linked:
-                matched = next((a for a in applications if a.id == linked.application_id), None)
+                .all()
+            }
+            if len(linked_ids) == 1:
+                matched = next((a for a in applications if a.id in linked_ids), None)
                 if matched:
                     candidate_applications = [matched]
 
         result = analyze_email(email, candidate_applications)
+
+        if result.auto_create:
+            new_application = Application(
+                user_id=user.id,
+                company=result.suggested_company,
+                role_title=result.suggested_role or "Unknown",
+                status="applied",
+                sync_updated_at=datetime.utcnow(),
+            )
+            db.session.add(new_application)
+            db.session.flush()  # populate new_application.id for the backfill below
+            applications.append(new_application)  # so later emails in this batch can match it too
+            db.session.add(
+                ProcessedEmail(
+                    user_id=user.id,
+                    gmail_message_id=message_id,
+                    thread_id=thread_id,
+                    application_id=new_application.id,
+                )
+            )
+            updated.append(
+                {"application_id": new_application.id, "company": new_application.company, "status": "applied"}
+            )
+            continue
+
         resolved_application_id = result.application_id if (result.confident and result.application_id) else None
         db.session.add(
             ProcessedEmail(

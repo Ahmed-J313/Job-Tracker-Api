@@ -629,6 +629,104 @@ def test_sync_passes_full_applications_when_thread_not_linked(
     assert captured_counts == [2]
 
 
+def test_sync_does_not_narrow_when_thread_linked_to_multiple_applications(
+    client, app, gmail_connected_user, auth_headers
+):
+    with app.app_context():
+        appn1 = Application(user_id=gmail_connected_user, company="Acme", role_title="Engineer", status="applied")
+        appn2 = Application(user_id=gmail_connected_user, company="Globex", role_title="PM", status="applied")
+        _db.session.add_all([appn1, appn2])
+        _db.session.commit()
+        app1_id, app2_id = appn1.id, appn2.id
+
+        # Same thread already linked to two distinct applications (an
+        # unusual state, but the code must not guess which one wins).
+        _db.session.add_all(
+            [
+                ProcessedEmail(
+                    user_id=gmail_connected_user, gmail_message_id="m0", thread_id="thread-conflict",
+                    application_id=app1_id,
+                ),
+                ProcessedEmail(
+                    user_id=gmail_connected_user, gmail_message_id="m1", thread_id="thread-conflict",
+                    application_id=app2_id,
+                ),
+            ]
+        )
+        _db.session.commit()
+
+    captured_counts = []
+
+    def _fake_analyze(email, apps):
+        captured_counts.append(len(apps))
+        return EmailResult(application_id=None, status=None, confident=False, reason="unsure")
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg2"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg2",
+            "thread_id": "thread-conflict",
+            "subject": "Update",
+            "sender": "hr@acme.com",
+            "snippet": "update",
+            "body": "update",
+        },
+    ), patch("app.gmail.analyze_email", side_effect=_fake_analyze):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp.status_code == 200
+
+    assert captured_counts == [2]
+
+
+def test_sync_auto_creates_application_for_confirmed_new_employer(
+    client, app, gmail_connected_user, auth_headers
+):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "thread_id": "thread-stripe",
+            "subject": "Thanks for applying to Stripe!",
+            "sender": "no-reply@stripe.com",
+            "snippet": "received",
+            "body": "received",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=None,
+            status="applied",
+            confident=True,
+            reason="confirmation",
+            suggested_company="Stripe",
+            suggested_role="Software Engineer",
+            auto_create=True,
+        ),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert len(data["updated"]) == 1
+    assert data["updated"][0]["company"] == "Stripe"
+    assert data["updated"][0]["status"] == "applied"
+    app_id = data["updated"][0]["application_id"]
+
+    with app.app_context():
+        created = _db.session.get(Application, app_id)
+        assert created.company == "Stripe"
+        assert created.role_title == "Software Engineer"
+        assert created.status == "applied"
+        assert created.sync_updated_at is not None
+
+        pe = ProcessedEmail.query.filter_by(gmail_message_id="msg1").first()
+        assert pe.application_id == app_id
+
+
 def test_sync_sets_sync_updated_at_on_status_update(client, app, gmail_connected_user, auth_headers):
     with app.app_context():
         appn = Application(user_id=gmail_connected_user, company="Acme Corp", role_title="Engineer", status="applied")
