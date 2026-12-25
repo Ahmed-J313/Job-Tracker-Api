@@ -366,6 +366,37 @@ def test_create_application_from_review_item_backfills_processed_email(client, a
         assert pe.application_id == app_id
 
 
+def test_create_application_from_review_item_is_idempotent_against_existing(client, app, user, auth_headers):
+    # An application for this exact company + role is already on file -
+    # resolving the suggestion must link to it, never create a duplicate.
+    with app.app_context():
+        existing = Application(user_id=user, company="Stripe", role_title="Software Engineer, New Grad", status="applied")
+        _db.session.add(existing)
+        _db.session.add(ProcessedEmail(user_id=user, gmail_message_id="m1", thread_id="thread-stripe"))
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            subject="Thanks for applying to Stripe!",
+            reason="confirms a new application, not on file",
+            kind="new_application",
+            suggested_company="Stripe",
+            suggested_role="Software Engineer, New Grad",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        existing_id, item_id = existing.id, item.id
+
+    resp = client.post(f"/api/gmail/review-items/{item_id}/create-application", headers=auth_headers)
+    assert resp.status_code == 201
+    assert resp.get_json()["application"]["id"] == existing_id
+
+    with app.app_context():
+        apps = Application.query.filter_by(user_id=user, company="Stripe").all()
+        assert len(apps) == 1
+        pe = ProcessedEmail.query.filter_by(gmail_message_id="m1").first()
+        assert pe.application_id == existing_id
+
+
 def test_create_application_falls_back_to_unknown_role(client, app, user, auth_headers):
     with app.app_context():
         item = EmailReviewItem(
@@ -865,6 +896,61 @@ def test_bulk_create_applications_backfills_processed_email(client, app, user, a
         pe2 = ProcessedEmail.query.filter_by(gmail_message_id="m2").first()
         assert pe1.application_id == apps_by_company["Stripe"]
         assert pe2.application_id == apps_by_company["Noom"]
+
+
+def test_bulk_create_applications_idempotent_against_existing_and_duplicate_suggestions(
+    client, app, user, auth_headers
+):
+    # item1 duplicates an application already on file; item2 and item3
+    # both suggest the exact same new company+role within the same
+    # request. Neither case should produce a duplicate Application row.
+    with app.app_context():
+        existing = Application(user_id=user, company="Stripe", role_title="SWE", status="applied")
+        _db.session.add(existing)
+        _db.session.add_all(
+            [
+                ProcessedEmail(user_id=user, gmail_message_id="m1", thread_id="t1"),
+                ProcessedEmail(user_id=user, gmail_message_id="m2", thread_id="t2"),
+                ProcessedEmail(user_id=user, gmail_message_id="m3", thread_id="t3"),
+            ]
+        )
+        item1 = EmailReviewItem(
+            user_id=user, gmail_message_id="m1", reason="new app", kind="new_application",
+            suggested_company="Stripe", suggested_role="SWE",
+        )
+        item2 = EmailReviewItem(
+            user_id=user, gmail_message_id="m2", reason="new app", kind="new_application",
+            suggested_company="Noom", suggested_role="Backend Engineer",
+        )
+        item3 = EmailReviewItem(
+            user_id=user, gmail_message_id="m3", reason="new app", kind="new_application",
+            suggested_company="Noom", suggested_role="Backend Engineer",
+        )
+        _db.session.add_all([item1, item2, item3])
+        _db.session.commit()
+        existing_id = existing.id
+        item_ids = [item1.id, item2.id, item3.id]
+
+    resp = client.post(
+        "/api/gmail/review-items/bulk-create-applications",
+        headers=auth_headers,
+        json={"item_ids": item_ids},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["created"] == 1  # only Noom is genuinely new
+
+    with app.app_context():
+        stripe_apps = Application.query.filter_by(user_id=user, company="Stripe").all()
+        noom_apps = Application.query.filter_by(user_id=user, company="Noom").all()
+        assert len(stripe_apps) == 1
+        assert len(noom_apps) == 1
+
+        pe1 = ProcessedEmail.query.filter_by(gmail_message_id="m1").first()
+        pe2 = ProcessedEmail.query.filter_by(gmail_message_id="m2").first()
+        pe3 = ProcessedEmail.query.filter_by(gmail_message_id="m3").first()
+        assert pe1.application_id == existing_id
+        assert pe2.application_id == noom_apps[0].id
+        assert pe3.application_id == noom_apps[0].id
 
 
 def test_bulk_create_applications_cannot_touch_other_users_items(client, app, user, other_auth_headers):

@@ -9,7 +9,7 @@ from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 from app import db, limiter
 from app.crypto import TokenEncryptionNotConfigured, decrypt_token, encrypt_token
-from app.email_classifier import analyze_email
+from app.email_classifier import _match_role, _normalize_company, analyze_email
 from app.gmail_client import (
     GmailReauthRequired,
     get_message_summary,
@@ -346,6 +346,22 @@ def resolve_review_item(item_id):
     return jsonify(item.to_dict()), 200
 
 
+def _find_or_create_application(user_id, company, role, match_text, candidate_pool):
+    # Idempotent against an existing same-company + same-role/requisition
+    # application - resolving a duplicate suggestion links to the existing
+    # application instead of creating another row.
+    same_company = [a for a in candidate_pool if _normalize_company(a.company) == _normalize_company(company)]
+    if same_company:
+        matched_app, outcome = _match_role(match_text, same_company)
+        if outcome == "matched":
+            return matched_app, False
+
+    application = Application(user_id=user_id, company=company, role_title=role or "Unknown", status="applied")
+    db.session.add(application)
+    db.session.flush()  # populate application.id for the backfill below
+    return application, True
+
+
 @gmail_bp.route("/review-items/<int:item_id>/create-application", methods=["POST"])
 @jwt_required()
 def create_application_from_review_item(item_id):
@@ -355,19 +371,17 @@ def create_application_from_review_item(item_id):
     if item.kind != "new_application" or not item.suggested_company:
         return jsonify({"error": "This review item has no suggested application to create"}), 400
 
-    application = Application(
-        user_id=_current_user_id(),
-        company=item.suggested_company,
-        role_title=item.suggested_role or "Unknown",
-        status="applied",
+    user_id = _current_user_id()
+    existing_apps = Application.query.filter_by(user_id=user_id).all()
+    match_text = f"{item.subject or ''} {item.snippet or ''} {item.suggested_role or ''}"
+    application, _created = _find_or_create_application(
+        user_id, item.suggested_company, item.suggested_role, match_text, existing_apps
     )
-    db.session.add(application)
-    db.session.flush()  # populate application.id for the backfill below
 
     # Backfill so thread-id matching can find this application for any later
     # reply in the same thread (rejection, interview invite, etc.) instead
     # of leaving company+role to disambiguate all over again.
-    ProcessedEmail.query.filter_by(user_id=_current_user_id(), gmail_message_id=item.gmail_message_id).update(
+    ProcessedEmail.query.filter_by(user_id=user_id, gmail_message_id=item.gmail_message_id).update(
         {"application_id": application.id}
     )
 
@@ -393,6 +407,8 @@ def bulk_create_applications_from_review_items():
         ).all()
     }
 
+    existing_apps = Application.query.filter_by(user_id=user_id).all()
+
     created = 0
     skipped_ids = []
 
@@ -402,14 +418,16 @@ def bulk_create_applications_from_review_items():
             skipped_ids.append(item_id)
             continue
 
-        application = Application(
-            user_id=user_id,
-            company=item.suggested_company,
-            role_title=item.suggested_role or "Unknown",
-            status="applied",
+        match_text = f"{item.subject or ''} {item.snippet or ''} {item.suggested_role or ''}"
+        # existing_apps also catches duplicate suggestions created earlier
+        # in this same bulk request, since newly-created ones get appended
+        # to the same pool below.
+        application, was_created = _find_or_create_application(
+            user_id, item.suggested_company, item.suggested_role, match_text, existing_apps
         )
-        db.session.add(application)
-        db.session.flush()  # populate application.id for the backfill below
+        if was_created:
+            existing_apps.append(application)
+            created += 1
 
         ProcessedEmail.query.filter_by(user_id=user_id, gmail_message_id=item.gmail_message_id).update(
             {"application_id": application.id}
@@ -417,7 +435,6 @@ def bulk_create_applications_from_review_items():
 
         item.resolution = "resolved"
         item.resolved_at = datetime.utcnow()
-        created += 1
 
     db.session.commit()
     return jsonify({"created": created, "skipped_ids": skipped_ids}), 200
