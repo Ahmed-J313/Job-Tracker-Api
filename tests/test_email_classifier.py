@@ -79,6 +79,26 @@ def test_pattern_match_application_multiple():
     assert confident is False
 
 
+def test_pattern_match_application_same_company_role_narrows_match():
+    apps = [
+        FakeApplication(1, "Citizens", role_title="Citizens Teller - Part Time-50199"),
+        FakeApplication(2, "Citizens", role_title="Citizens Teller - Part Time-50038"),
+    ]
+    app, confident = pattern_match_application("Next steps for Citizens Teller - Part Time-50038", apps)
+    assert confident is True
+    assert app.id == 2
+
+
+def test_pattern_match_application_same_company_no_role_text_stays_ambiguous():
+    apps = [
+        FakeApplication(1, "Citizens", role_title="Citizens Teller - Part Time-50199"),
+        FakeApplication(2, "Citizens", role_title="Citizens Teller - Part Time-50038"),
+    ]
+    app, confident = pattern_match_application("Your Citizens interview link is ready", apps)
+    assert app is None
+    assert confident is False
+
+
 # ---------- is_platform_sender ----------
 
 

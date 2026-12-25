@@ -69,12 +69,60 @@ def pattern_classify_status(text):
     return None, False
 
 
+# ATS role titles put the requisition id right after the role name, joined by
+# a hyphen ("Universal Banker-26100679", "Teller - Part Time-50199") - that's
+# the one unambiguous signal multi-role-same-company mail can give us.
+REQUISITION_RE = re.compile(r"[-–]\s*(\d{4,})\b")
+TRAILING_REQUISITION_RE = re.compile(r"(\d{4,})\s*$")
+
+
+def _extract_requisition(role_title):
+    if not role_title:
+        return None
+    match = TRAILING_REQUISITION_RE.search(role_title.strip())
+    return match.group(1) if match else None
+
+
+def _match_role(text, candidates):
+    """Resolve which of several same-company applications (if any) this
+    email is about.
+
+    Returns (application_or_None, outcome):
+    - "matched": exactly one candidate corresponds to this email
+    - "no_match": the email names a specific requisition that belongs to
+      none of the candidates - a different role entirely, not one of these
+    - "ambiguous": more than one candidate remains and nothing narrows it
+      down - never guess which one
+    """
+    text_requisitions = set(REQUISITION_RE.findall(text))
+    if text_requisitions:
+        req_matched = [a for a in candidates if _extract_requisition(a.role_title) in text_requisitions]
+        if len(req_matched) == 1:
+            return req_matched[0], "matched"
+        if not req_matched:
+            return None, "no_match"
+        return None, "ambiguous"
+
+    text_norm = _normalize(text)
+    role_matched = [a for a in candidates if _normalize(a.role_title) and _normalize(a.role_title) in text_norm]
+    if len(role_matched) == 1:
+        return role_matched[0], "matched"
+    if len(candidates) == 1:
+        # Role unstated and only one application for this company - nothing
+        # contradicts it, so it's the match.
+        return candidates[0], "matched"
+    return None, "ambiguous"
+
+
 def pattern_match_application(text, applications):
     text_norm = _normalize(text)
-    matched = [a for a in applications if _normalize(a.company) and _normalize(a.company) in text_norm]
-    if len(matched) == 1:
-        return matched[0], True
-    return None, False
+    company_matched = [a for a in applications if _normalize(a.company) and _normalize(a.company) in text_norm]
+
+    if not company_matched:
+        return None, False
+
+    application, outcome = _match_role(text, company_matched)
+    return (application, True) if outcome == "matched" else (None, False)
 
 
 def _sender_domain(sender):
