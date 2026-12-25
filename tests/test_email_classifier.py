@@ -209,7 +209,12 @@ def test_analyze_email_confident_match_no_status_change_is_skipped_not_reviewed(
     assert result.status is None
 
 
-def test_analyze_email_llm_unconfident_goes_to_review():
+def test_analyze_email_unmatched_low_confidence_no_new_app_skips_silently():
+    # The prompt only sets suggest_new_application=False here for a job
+    # platform/board notification, a newsletter, a job alert digest, or
+    # recruiter cold outreach - never for genuine uncertainty - so this
+    # combination is confidently noise, not review. Matches what Haiku
+    # actually returns for marketing mail like a careers newsletter.
     email = {"subject": "re: update", "sender": "x@y.com", "snippet": "hmm", "body": "hmm"}
     apps = [FakeApplication(1, "Acme Corp", status="applied")]
     fake_analysis = EmailAnalysis(
@@ -221,11 +226,13 @@ def test_analyze_email_llm_unconfident_goes_to_review():
         suggest_new_application=False,
         suggested_company=None,
         suggested_role=None,
-        reason="not sure",
+        reason="generic career newsletter, not tied to a specific application",
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
-    assert result.confident is False
+    assert result.confident is True
+    assert result.application_id is None
+    assert result.status is None
 
 
 def test_analyze_email_llm_confidently_unrelated_skips_silently():

@@ -13,6 +13,7 @@ from app.email_classifier import analyze_email
 from app.gmail_client import (
     GmailReauthRequired,
     get_message_summary,
+    is_ats_sender,
     list_recent_message_ids,
     refresh_access_token,
 )
@@ -196,6 +197,13 @@ def sync():
             email = get_message_summary(access_token, message_id)
         except requests.RequestException:
             continue  # leave unprocessed, pick it up on the next sync
+
+        if email.get("list_unsubscribe") and not is_ats_sender(email["sender"]):
+            db.session.add(
+                ProcessedEmail(user_id=user.id, gmail_message_id=message_id, thread_id=email.get("thread_id"))
+            )
+            skipped += 1
+            continue
 
         result = analyze_email(email, applications)
         db.session.add(

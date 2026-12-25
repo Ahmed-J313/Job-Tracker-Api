@@ -1,4 +1,5 @@
 import base64
+import re
 from html.parser import HTMLParser
 
 import requests
@@ -8,8 +9,9 @@ GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 BODY_TRUNCATE_LENGTH = 6000
 
 # ATS vendors send confirmation/interview/rejection mail from these domains
-# on behalf of whatever employer is using them - sender-based match, so it
-# goes straight through regardless of phrasing.
+# on behalf of whatever employer is using them - mail from here is almost
+# never junk, so it's both a query prefilter and a signal we trust when
+# deciding whether a marketing-looking email is actually from a real ATS.
 ATS_SENDER_DOMAINS = (
     "greenhouse-mail.io",
     "ashbyhq.com",
@@ -44,6 +46,24 @@ DEFAULT_SYNC_QUERY = (
     + " OR ".join(JOB_RELATED_PHRASES)
     + ")"
 )
+
+
+def _sender_domain(sender):
+    # Handles both "Name <addr@domain.com>" and a bare "addr@domain.com".
+    match = re.search(r"@([\w.-]+)", sender or "")
+    return match.group(1).lower() if match else None
+
+
+def is_ats_sender(sender):
+    domain = _sender_domain(sender)
+    if not domain:
+        return False
+    domain_parts = domain.split(".")
+    for ats_domain in ATS_SENDER_DOMAINS:
+        ats_parts = ats_domain.split(".")
+        if domain_parts[-len(ats_parts):] == ats_parts:
+            return True
+    return False
 
 
 class GmailReauthRequired(Exception):
@@ -161,4 +181,5 @@ def get_message_summary(access_token, message_id):
         "sender": headers.get("From", ""),
         "snippet": data.get("snippet", ""),
         "body": extract_body_text(payload),
+        "list_unsubscribe": headers.get("List-Unsubscribe"),
     }

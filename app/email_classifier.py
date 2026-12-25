@@ -217,6 +217,12 @@ def analyze_email(email, applications):
                 suggested_company=analysis.suggested_company,
                 suggested_role=analysis.suggested_role or "Unknown",
             )
+        if analysis.application_match_confidence == "low":
+            # The prompt only sets suggest_new_application=False here for a job
+            # platform/board notification, a newsletter, a job alert digest, or
+            # recruiter cold outreach - never for genuine uncertainty - so this
+            # is confidently noise, not something that needs a human look.
+            return EmailResult(None, None, True, analysis.reason)
         return EmailResult(None, None, False, analysis.reason)
 
     if status is None:

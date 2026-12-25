@@ -6,6 +6,7 @@ from app.gmail_client import (
     DEFAULT_SYNC_QUERY,
     extract_body_text,
     get_message_summary,
+    is_ats_sender,
     list_recent_message_ids,
 )
 
@@ -42,6 +43,29 @@ def test_default_sync_query_covers_archived_mail():
     assert "in:inbox" not in DEFAULT_SYNC_QUERY
     for excluded in ("-in:sent", "-in:drafts", "-in:trash", "-in:spam"):
         assert excluded in DEFAULT_SYNC_QUERY
+
+
+# ---------- is_ats_sender ----------
+
+
+def test_is_ats_sender_bare_address():
+    assert is_ats_sender("no-reply@us.greenhouse-mail.io") is True
+
+
+def test_is_ats_sender_name_and_address():
+    assert is_ats_sender("Ashby <no-reply@ashbyhq.com>") is True
+
+
+def test_is_ats_sender_subdomain():
+    assert is_ats_sender("notify@mail.modernhire.com") is True
+
+
+def test_is_ats_sender_direct_employer_is_not_ats():
+    assert is_ats_sender("hr@acme.com") is False
+
+
+def test_is_ats_sender_missing_address():
+    assert is_ats_sender("not an email address") is False
 
 
 def test_list_recent_message_ids_can_override_query():
@@ -154,3 +178,26 @@ def test_get_message_summary_uses_full_format():
     assert result["sender"] == "a@b.com"
     assert result["snippet"] == "hi there"
     assert result["body"] == "the body content"
+    assert result["list_unsubscribe"] is None
+
+
+def test_get_message_summary_picks_up_list_unsubscribe_header():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "threadId": "thread-123",
+        "snippet": "hi there",
+        "payload": {
+            "headers": [
+                {"name": "Subject", "value": "Hello"},
+                {"name": "From", "value": "a@b.com"},
+                {"name": "List-Unsubscribe", "value": "<mailto:unsub@b.com>"},
+            ],
+            "mimeType": "text/plain",
+            "body": {"data": _b64("the body content")},
+        },
+    }
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp):
+        result = get_message_summary("fake-token", "msg1")
+
+    assert result["list_unsubscribe"] == "<mailto:unsub@b.com>"

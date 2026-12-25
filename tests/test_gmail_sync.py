@@ -175,6 +175,66 @@ def test_sync_skips_silently_when_confidently_unrelated(client, app, gmail_conne
         assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 1
 
 
+def test_sync_skips_marketing_with_list_unsubscribe_from_non_ats_sender(
+    client, app, gmail_connected_user, auth_headers
+):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "subject": "Find your next opportunity with us",
+            "sender": "no.reply@email.roberthalf.com",
+            "snippet": "new jobs for you",
+            "body": "new jobs for you",
+            "list_unsubscribe": "<mailto:unsub@email.roberthalf.com>",
+        },
+    ), patch("app.gmail.analyze_email") as mock_analyze:
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["skipped"] == 1
+    assert data["needs_review"] == 0
+    mock_analyze.assert_not_called()
+    with app.app_context():
+        assert EmailReviewItem.query.count() == 0
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 1
+
+
+def test_sync_does_not_header_skip_ats_sender_even_with_list_unsubscribe(
+    client, app, gmail_connected_user, auth_headers
+):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "subject": "Thank you for applying to Acme",
+            "sender": "no-reply@us.greenhouse-mail.io",
+            "snippet": "received",
+            "body": "received",
+            "list_unsubscribe": "<mailto:unsub@greenhouse-mail.io>",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=None,
+            status=None,
+            confident=False,
+            reason="new application to Acme",
+            suggested_company="Acme",
+            suggested_role="Engineer",
+        ),
+    ) as mock_analyze:
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    mock_analyze.assert_called_once()
+
+
 def test_sync_dedups_already_processed_messages(client, app, gmail_connected_user, auth_headers):
     with app.app_context():
         _db.session.add(ProcessedEmail(user_id=gmail_connected_user, gmail_message_id="msg1"))
