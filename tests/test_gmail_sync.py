@@ -1,3 +1,4 @@
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
@@ -1112,3 +1113,439 @@ def test_deleting_application_sets_processed_email_application_id_null(app, user
 
         refreshed = _db.session.get(ProcessedEmail, pe_id)
         assert refreshed.application_id is None
+
+
+# ---------- Phase 4: review-item context plumbing ----------
+
+
+def test_sync_persists_candidates_status_reason_thread_on_ambiguous_item(
+    client, app, gmail_connected_user, auth_headers
+):
+    with app.app_context():
+        app1 = Application(user_id=gmail_connected_user, company="Globex", role_title="Engineer", status="applied")
+        app2 = Application(user_id=gmail_connected_user, company="Globex", role_title="Designer", status="applied")
+        _db.session.add_all([app1, app2])
+        _db.session.commit()
+        app1_id, app2_id = app1.id, app2.id
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "subject": "Globex update",
+            "sender": "hr@globex.com",
+            "snippet": "update",
+            "body": "update",
+            "thread_id": "thread-globex",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=None,
+            status=None,
+            confident=False,
+            reason="ambiguous which Globex role this is about",
+            candidate_application_ids=[app1_id, app2_id],
+            suggested_status="applied",
+            reason_code="ambiguous_company_match",
+        ),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        item = EmailReviewItem.query.filter_by(gmail_message_id="msg1").first()
+        assert set(item.candidate_application_ids) == {app1_id, app2_id}
+        assert item.suggested_status == "applied"
+        assert item.reason_code == "ambiguous_company_match"
+        assert item.thread_id == "thread-globex"
+
+
+def test_sync_review_item_creation_is_idempotent_against_existing(
+    client, app, gmail_connected_user, auth_headers
+):
+    # Simulates a race/retry where a review item already exists for this
+    # message - sync must not create a second row or raise, even though
+    # ProcessedEmail hasn't been written for it yet either.
+    with app.app_context():
+        _db.session.add(
+            EmailReviewItem(user_id=gmail_connected_user, gmail_message_id="msg1", reason="already queued")
+        )
+        _db.session.commit()
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "subject": "Globex update",
+            "sender": "hr@globex.com",
+            "snippet": "update",
+            "body": "update",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(application_id=None, status=None, confident=False, reason="still unsure"),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        items = EmailReviewItem.query.filter_by(gmail_message_id="msg1").all()
+        assert len(items) == 1
+        assert items[0].reason == "already queued"
+
+
+def test_assign_applies_forward_status_and_backfills_processed_email(client, app, user, auth_headers):
+    with app.app_context():
+        appn = Application(user_id=user, company="Globex", role_title="Engineer", status="applied")
+        _db.session.add(appn)
+        _db.session.add(ProcessedEmail(user_id=user, gmail_message_id="m1", thread_id="t1"))
+        _db.session.commit()
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="ambiguous",
+            candidate_application_ids=[appn.id],
+            suggested_status="interviewing",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        app_id, item_id = appn.id, item.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": app_id, "apply_status": True},
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["application"]["status"] == "interviewing"
+    assert data["review_item"]["resolution"] == "resolved"
+    assert data["review_item"]["selected_application_id"] == app_id
+
+    with app.app_context():
+        appn = _db.session.get(Application, app_id)
+        assert appn.status == "interviewing"
+        assert appn.sync_updated_at is not None
+        pe = ProcessedEmail.query.filter_by(gmail_message_id="m1").first()
+        assert pe.application_id == app_id
+
+
+def test_assign_same_status_is_noop(client, app, user, auth_headers):
+    with app.app_context():
+        appn = Application(user_id=user, company="Globex", role_title="Engineer", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="ambiguous",
+            candidate_application_ids=[appn.id],
+            suggested_status="applied",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        app_id, item_id = appn.id, item.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": app_id, "apply_status": True},
+    )
+    assert resp.status_code == 200
+    with app.app_context():
+        appn = _db.session.get(Application, app_id)
+        assert appn.status == "applied"
+        assert appn.sync_updated_at is None
+
+
+def test_assign_cannot_move_terminal_application_backward(client, app, user, auth_headers):
+    with app.app_context():
+        appn = Application(user_id=user, company="Globex", role_title="Engineer", status="rejected")
+        _db.session.add(appn)
+        _db.session.commit()
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="ambiguous",
+            candidate_application_ids=[appn.id],
+            suggested_status="interviewing",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        app_id, item_id = appn.id, item.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": app_id, "apply_status": True},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["review_item"]["resolution"] == "resolved"
+    with app.app_context():
+        appn = _db.session.get(Application, app_id)
+        assert appn.status == "rejected"
+        assert appn.sync_updated_at is None
+
+
+def test_assign_rejects_another_users_review_item(client, app, user, other_user, auth_headers):
+    with app.app_context():
+        item = EmailReviewItem(user_id=other_user, gmail_message_id="m1", reason="ambiguous")
+        appn = Application(user_id=user, company="Globex", role_title="Engineer", status="applied")
+        _db.session.add_all([item, appn])
+        _db.session.commit()
+        item_id, app_id = item.id, appn.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": app_id},
+    )
+    assert resp.status_code == 404
+
+
+def test_assign_rejects_another_users_application(client, app, user, other_user, auth_headers):
+    with app.app_context():
+        item = EmailReviewItem(user_id=user, gmail_message_id="m1", reason="ambiguous")
+        other_app = Application(user_id=other_user, company="Globex", role_title="Engineer", status="applied")
+        _db.session.add_all([item, other_app])
+        _db.session.commit()
+        item_id, other_app_id = item.id, other_app.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": other_app_id},
+    )
+    assert resp.status_code == 404
+
+
+def test_assign_rejects_application_outside_candidate_list(client, app, user, auth_headers):
+    with app.app_context():
+        candidate_app = Application(user_id=user, company="Globex", role_title="Engineer", status="applied")
+        other_app = Application(user_id=user, company="Initrode", role_title="Analyst", status="applied")
+        _db.session.add_all([candidate_app, other_app])
+        _db.session.commit()
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="ambiguous",
+            candidate_application_ids=[candidate_app.id],
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        item_id, other_app_id = item.id, other_app.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": other_app_id},
+    )
+    assert resp.status_code == 400
+
+
+def test_assign_old_item_with_no_candidates_allows_any_owned_application(client, app, user, auth_headers):
+    with app.app_context():
+        appn = Application(user_id=user, company="Initrode", role_title="Analyst", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        # Pre-migration-style item: no candidates were ever populated.
+        item = EmailReviewItem(user_id=user, gmail_message_id="m1", reason="unsure")
+        _db.session.add(item)
+        _db.session.commit()
+        app_id, item_id = appn.id, item.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": app_id},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["review_item"]["selected_application_id"] == app_id
+
+
+def test_assign_retry_is_idempotent(client, app, user, auth_headers):
+    with app.app_context():
+        appn = Application(user_id=user, company="Globex", role_title="Engineer", status="applied")
+        other_app = Application(user_id=user, company="Initrode", role_title="Analyst", status="applied")
+        _db.session.add_all([appn, other_app])
+        _db.session.commit()
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="ambiguous",
+            candidate_application_ids=[],
+            suggested_status="interviewing",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        app_id, other_app_id, item_id = appn.id, other_app.id, item.id
+
+    resp1 = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": app_id, "apply_status": True},
+    )
+    assert resp1.status_code == 200
+    assert resp1.get_json()["application"]["status"] == "interviewing"
+
+    # Retry/double-click with a DIFFERENT application_id - must not reapply
+    # or move the assignment, since the item is already resolved.
+    resp2 = client.post(
+        f"/api/gmail/review-items/{item_id}/assign",
+        headers=auth_headers,
+        json={"application_id": other_app_id, "apply_status": True},
+    )
+    assert resp2.status_code == 200
+    assert resp2.get_json()["application"]["id"] == app_id
+
+    with app.app_context():
+        other = _db.session.get(Application, other_app_id)
+        assert other.status == "applied"  # untouched by the retried request
+
+
+def test_assign_requires_auth(client):
+    resp = client.post("/api/gmail/review-items/1/assign", json={"application_id": 1})
+    assert resp.status_code == 401
+
+
+def test_create_application_uses_suggested_status_instead_of_always_applied(client, app, user, auth_headers):
+    with app.app_context():
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="interview invite, employer not on file",
+            kind="new_application",
+            suggested_company="Initrode",
+            suggested_role="Analyst",
+            suggested_status="interviewing",
+            reason_code="unknown_application",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        item_id = item.id
+
+    resp = client.post(f"/api/gmail/review-items/{item_id}/create-application", headers=auth_headers)
+    assert resp.status_code == 201
+    assert resp.get_json()["application"]["status"] == "interviewing"
+
+
+def test_create_application_accepts_edited_company_role_status(client, app, user, auth_headers):
+    with app.app_context():
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="new app",
+            kind="new_application",
+            suggested_company="Initrode",
+            suggested_role="Analyst",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        item_id = item.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/create-application",
+        headers=auth_headers,
+        json={"company": "Initrode Inc", "role": "Senior Analyst", "status": "offer"},
+    )
+    assert resp.status_code == 201
+    data = resp.get_json()["application"]
+    assert data["company"] == "Initrode Inc"
+    assert data["role_title"] == "Senior Analyst"
+    assert data["status"] == "offer"
+
+
+def test_create_application_rejects_invalid_status(client, app, user, auth_headers):
+    with app.app_context():
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="new app",
+            kind="new_application",
+            suggested_company="Initrode",
+            suggested_role="Analyst",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        item_id = item.id
+
+    resp = client.post(
+        f"/api/gmail/review-items/{item_id}/create-application",
+        headers=auth_headers,
+        json={"status": "ghosted"},
+    )
+    assert resp.status_code == 400
+
+
+def test_bulk_dismiss_only_affects_owned_unresolved_items(client, app, user, other_user, auth_headers):
+    with app.app_context():
+        item1 = EmailReviewItem(user_id=user, gmail_message_id="m1", reason="unsure")
+        item2 = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m2",
+            reason="unsure",
+            resolution="dismissed",
+            resolved_at=datetime.utcnow(),
+        )
+        item3 = EmailReviewItem(user_id=other_user, gmail_message_id="m3", reason="unsure")
+        _db.session.add_all([item1, item2, item3])
+        _db.session.commit()
+        id1, id2, id3 = item1.id, item2.id, item3.id
+
+    resp = client.post(
+        "/api/gmail/review-items/bulk-dismiss",
+        headers=auth_headers,
+        json={"item_ids": [id1, id2, id3]},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["dismissed"] == 1  # only item1 was owned and unresolved
+
+    with app.app_context():
+        assert _db.session.get(EmailReviewItem, id1).resolution == "dismissed"
+        assert _db.session.get(EmailReviewItem, id3).resolution is None  # other user's item untouched
+
+
+def test_bulk_dismiss_requires_auth(client):
+    resp = client.post("/api/gmail/review-items/bulk-dismiss", json={"item_ids": [1]})
+    assert resp.status_code == 401
+
+
+def test_bulk_dismiss_requires_item_ids(client, auth_headers):
+    resp = client.post("/api/gmail/review-items/bulk-dismiss", headers=auth_headers, json={})
+    assert resp.status_code == 400
+
+
+def test_list_review_items_expands_only_owned_candidates_and_filters_deleted(
+    client, app, user, other_user, auth_headers
+):
+    with app.app_context():
+        owned_app = Application(user_id=user, company="Globex", role_title="Engineer", status="applied")
+        other_users_app = Application(user_id=other_user, company="Umbrella", role_title="Analyst", status="applied")
+        deleted_app = Application(user_id=user, company="Initrode", role_title="Clerk", status="applied")
+        _db.session.add_all([owned_app, other_users_app, deleted_app])
+        _db.session.commit()
+        owned_id, other_id, deleted_id = owned_app.id, other_users_app.id, deleted_app.id
+
+        _db.session.delete(deleted_app)
+        _db.session.commit()
+
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            reason="ambiguous",
+            candidate_application_ids=[owned_id, other_id, deleted_id],
+        )
+        _db.session.add(item)
+        _db.session.commit()
+
+    resp = client.get("/api/gmail/review-items", headers=auth_headers)
+    assert resp.status_code == 200
+    items = resp.get_json()
+    assert len(items) == 1
+    candidate_ids = {c["id"] for c in items[0]["candidates"]}
+    assert candidate_ids == {owned_id}

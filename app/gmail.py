@@ -8,6 +8,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 from app import db, limiter
+from app.applications import VALID_STATUSES
 from app.crypto import TokenEncryptionNotConfigured, decrypt_token, encrypt_token
 from app.email_classifier import _match_role, _normalize_company, analyze_email
 from app.gmail_client import (
@@ -295,19 +296,32 @@ def sync():
         elif result.confident:
             skipped += 1
         else:
-            db.session.add(
-                EmailReviewItem(
-                    user_id=user.id,
-                    gmail_message_id=message_id,
-                    subject=email["subject"],
-                    snippet=email["snippet"],
-                    sender=email["sender"],
-                    reason=result.reason,
-                    kind="new_application" if result.suggested_company else "ambiguous",
-                    suggested_company=result.suggested_company,
-                    suggested_role=result.suggested_role,
+            # Defensive against a race/retry creating the same review item
+            # twice - normal single-pass sync never gets here twice for one
+            # message (ProcessedEmail dedup already filters new_ids above),
+            # but a concurrent sync call or partial-batch retry shouldn't be
+            # able to violate the (user_id, gmail_message_id) uniqueness.
+            existing_item = EmailReviewItem.query.filter_by(
+                user_id=user.id, gmail_message_id=message_id
+            ).first()
+            if existing_item is None:
+                db.session.add(
+                    EmailReviewItem(
+                        user_id=user.id,
+                        gmail_message_id=message_id,
+                        subject=email["subject"],
+                        snippet=email["snippet"],
+                        sender=email["sender"],
+                        reason=result.reason,
+                        kind="new_application" if result.suggested_company else "ambiguous",
+                        suggested_company=result.suggested_company,
+                        suggested_role=result.suggested_role,
+                        candidate_application_ids=result.candidate_application_ids or [],
+                        suggested_status=result.suggested_status,
+                        reason_code=result.reason_code,
+                        thread_id=thread_id,
+                    )
                 )
-            )
             needs_review += 1
 
     db.session.commit()
@@ -325,15 +339,49 @@ def sync():
     )
 
 
+def _application_summary(application):
+    return {
+        "id": application.id,
+        "company": application.company,
+        "role_title": application.role_title,
+        "status": application.status,
+        "date_applied": application.date_applied.isoformat() if application.date_applied else None,
+    }
+
+
 @gmail_bp.route("/review-items", methods=["GET"])
 @jwt_required()
 def list_review_items():
+    user_id = _current_user_id()
     items = (
-        EmailReviewItem.query.filter_by(user_id=_current_user_id(), resolution=None)
+        EmailReviewItem.query.filter_by(user_id=user_id, resolution=None)
         .order_by(EmailReviewItem.created_at.desc())
         .all()
     )
-    return jsonify([item.to_dict() for item in items]), 200
+
+    all_candidate_ids = {
+        app_id for item in items for app_id in (item.candidate_application_ids or [])
+    }
+    # Owned-only and still-existing - a candidate id can outlive its
+    # Application if that row was later deleted.
+    owned_candidates = {
+        a.id: a
+        for a in Application.query.filter(
+            Application.id.in_(all_candidate_ids), Application.user_id == user_id
+        ).all()
+    } if all_candidate_ids else {}
+
+    payload = []
+    for item in items:
+        data = item.to_dict()
+        data["candidates"] = [
+            _application_summary(owned_candidates[app_id])
+            for app_id in (item.candidate_application_ids or [])
+            if app_id in owned_candidates
+        ]
+        payload.append(data)
+
+    return jsonify(payload), 200
 
 
 def _get_owned_review_item(item_id):
@@ -364,7 +412,32 @@ def resolve_review_item(item_id):
     return jsonify(item.to_dict()), 200
 
 
-def _find_or_create_application(user_id, company, role, match_text, candidate_pool):
+@gmail_bp.route("/review-items/bulk-dismiss", methods=["POST"])
+@jwt_required()
+def bulk_dismiss_review_items():
+    data = request.get_json(silent=True) or {}
+    item_ids = data.get("item_ids")
+    if not isinstance(item_ids, list) or not item_ids:
+        return jsonify({"error": "item_ids must be a non-empty list"}), 400
+
+    user_id = _current_user_id()
+    items = EmailReviewItem.query.filter(
+        EmailReviewItem.id.in_(item_ids), EmailReviewItem.user_id == user_id
+    ).all()
+
+    dismissed = 0
+    now = datetime.utcnow()
+    for item in items:
+        if item.resolution is None:
+            item.resolution = "dismissed"
+            item.resolved_at = now
+            dismissed += 1
+
+    db.session.commit()
+    return jsonify({"dismissed": dismissed}), 200
+
+
+def _find_or_create_application(user_id, company, role, match_text, candidate_pool, status="applied"):
     # Idempotent against an existing same-company + same-role/requisition
     # application - resolving a duplicate suggestion links to the existing
     # application instead of creating another row.
@@ -374,10 +447,65 @@ def _find_or_create_application(user_id, company, role, match_text, candidate_po
         if outcome == "matched":
             return matched_app, False
 
-    application = Application(user_id=user_id, company=company, role_title=role or "Unknown", status="applied")
+    application = Application(user_id=user_id, company=company, role_title=role or "Unknown", status=status)
     db.session.add(application)
     db.session.flush()  # populate application.id for the backfill below
     return application, True
+
+
+@gmail_bp.route("/review-items/<int:item_id>/assign", methods=["POST"])
+@jwt_required()
+def assign_review_item(item_id):
+    user_id = _current_user_id()
+    item = _get_owned_review_item(item_id)
+    if not item:
+        return jsonify({"error": "Review item not found"}), 404
+
+    if item.resolution is not None:
+        # Idempotent against a retried/double-clicked request - return the
+        # already-resolved state rather than reapplying or erroring.
+        application = (
+            db.session.get(Application, item.selected_application_id) if item.selected_application_id else None
+        )
+        return jsonify({"review_item": item.to_dict(), "application": application.to_dict() if application else None}), 200
+
+    data = request.get_json(silent=True) or {}
+    application_id = data.get("application_id")
+    apply_status = bool(data.get("apply_status"))
+
+    if not isinstance(application_id, int):
+        return jsonify({"error": "application_id is required"}), 400
+
+    application = Application.query.filter_by(id=application_id, user_id=user_id).first()
+    if not application:
+        return jsonify({"error": "Application not found"}), 404
+
+    candidate_ids = item.candidate_application_ids or []
+    if candidate_ids and application_id not in candidate_ids:
+        return jsonify({"error": "Selected application is not one of the candidates for this review item"}), 400
+
+    if (
+        apply_status
+        and item.suggested_status
+        and application.status not in ("offer", "rejected")
+        and STATUS_RANK[item.suggested_status] >= STATUS_RANK[application.status]
+        and item.suggested_status != application.status
+    ):
+        application.status = item.suggested_status
+        application.sync_updated_at = datetime.utcnow()
+
+    # Backfill so thread-id matching can find this application for any later
+    # reply in the same thread (rejection, interview invite, etc.) instead
+    # of leaving company+role to disambiguate all over again.
+    ProcessedEmail.query.filter_by(user_id=user_id, gmail_message_id=item.gmail_message_id).update(
+        {"application_id": application.id}
+    )
+
+    item.selected_application_id = application.id
+    item.resolution = "resolved"
+    item.resolved_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({"review_item": item.to_dict(), "application": application.to_dict()}), 200
 
 
 @gmail_bp.route("/review-items/<int:item_id>/create-application", methods=["POST"])
@@ -390,10 +518,29 @@ def create_application_from_review_item(item_id):
         return jsonify({"error": "This review item has no suggested application to create"}), 400
 
     user_id = _current_user_id()
+
+    if item.resolution is not None:
+        # Idempotent against a retried/double-clicked request - don't
+        # re-run dedupe against possibly-different edited values once this
+        # item has already been resolved.
+        application = (
+            db.session.get(Application, item.selected_application_id) if item.selected_application_id else None
+        )
+        return jsonify(
+            {"application": application.to_dict() if application else None, "review_item": item.to_dict()}
+        ), 201
+
+    data = request.get_json(silent=True) or {}
+    company = (data.get("company") or item.suggested_company or "").strip()
+    role = (data.get("role") or item.suggested_role or "").strip() or None
+    status = data.get("status") or item.suggested_status or "applied"
+    if status not in VALID_STATUSES:
+        return jsonify({"error": f"status must be one of {sorted(VALID_STATUSES)}"}), 400
+
     existing_apps = Application.query.filter_by(user_id=user_id).all()
-    match_text = f"{item.subject or ''} {item.snippet or ''} {item.suggested_role or ''}"
+    match_text = f"{item.subject or ''} {item.snippet or ''} {role or ''}"
     application, _created = _find_or_create_application(
-        user_id, item.suggested_company, item.suggested_role, match_text, existing_apps
+        user_id, company, role, match_text, existing_apps, status=status
     )
 
     # Backfill so thread-id matching can find this application for any later
@@ -403,6 +550,7 @@ def create_application_from_review_item(item_id):
         {"application_id": application.id}
     )
 
+    item.selected_application_id = application.id
     item.resolution = "resolved"
     item.resolved_at = datetime.utcnow()
     db.session.commit()
@@ -436,12 +584,22 @@ def bulk_create_applications_from_review_items():
             skipped_ids.append(item_id)
             continue
 
+        if item.resolution is not None:
+            # Already resolved (earlier call, or part of a retried batch) -
+            # don't recreate or re-dedupe.
+            continue
+
         match_text = f"{item.subject or ''} {item.snippet or ''} {item.suggested_role or ''}"
         # existing_apps also catches duplicate suggestions created earlier
         # in this same bulk request, since newly-created ones get appended
         # to the same pool below.
         application, was_created = _find_or_create_application(
-            user_id, item.suggested_company, item.suggested_role, match_text, existing_apps
+            user_id,
+            item.suggested_company,
+            item.suggested_role,
+            match_text,
+            existing_apps,
+            status=item.suggested_status or "applied",
         )
         if was_created:
             existing_apps.append(application)
@@ -451,6 +609,7 @@ def bulk_create_applications_from_review_items():
             {"application_id": application.id}
         )
 
+        item.selected_application_id = application.id
         item.resolution = "resolved"
         item.resolved_at = datetime.utcnow()
 
