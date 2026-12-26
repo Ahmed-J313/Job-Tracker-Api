@@ -10,12 +10,12 @@ from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from app import db, limiter
 from app.applications import VALID_STATUSES
 from app.crypto import TokenEncryptionNotConfigured, decrypt_token, encrypt_token
-from app.email_classifier import _match_role, _normalize_company, analyze_email
+from app.email_classifier import _match_role, _normalize_company, analyze_email, is_platform_sender
 from app.gmail_client import (
     GmailReauthRequired,
     get_message_summary,
     is_ats_sender,
-    list_recent_message_ids,
+    list_message_ids_page,
     refresh_access_token,
 )
 from app.models import Application, EmailReviewItem, ProcessedEmail, User
@@ -27,8 +27,14 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 STATE_SALT = "gmail-connect-state"
 STATE_MAX_AGE_SECONDS = 600
-SYNC_BATCH_LIMIT = 20
 STATUS_RANK = {"applied": 0, "interviewing": 1, "offer": 2, "rejected": 2}
+
+# Safety caps for a single /sync call - paging newest-first stops as soon as
+# any one of these is hit, regardless of how much more Gmail has to offer.
+CANDIDATE_SCAN_CAP = 2000  # total ids seen across list pages (cheap to list)
+MESSAGE_FETCH_CAP = 100  # full message fetches attempted (expensive)
+CLASSIFIER_BOUND_CAP = 20  # emails reaching analyze_email (LLM-bound cost)
+LIST_PAGE_SIZE = 50
 
 
 def _current_user_id():
@@ -174,165 +180,216 @@ def sync():
     except requests.RequestException:
         return jsonify({"error": "Could not reach Google to refresh the Gmail connection"}), 502
 
-    try:
-        message_ids = list_recent_message_ids(access_token)
-    except requests.RequestException:
-        return jsonify({"error": "Could not reach Gmail"}), 502
-
-    already_processed = {
-        pe.gmail_message_id
-        for pe in ProcessedEmail.query.filter_by(user_id=user.id)
-        .filter(ProcessedEmail.gmail_message_id.in_(message_ids))
-        .all()
-    }
-    new_ids = [m for m in message_ids if m not in already_processed][:SYNC_BATCH_LIMIT]
-
     applications = Application.query.filter_by(user_id=user.id).all()
 
+    scanned = 0  # message fetches attempted, success or failure
+    candidates_scanned = 0  # ids seen across list pages, including duplicates
     updated = []
     needs_review = 0
     skipped = 0
+    classifier_bound = 0  # emails that reached analyze_email
+    seen_ids = set()  # ids already handled earlier in this same sync call
+    has_more = False
+    page_token = None
 
-    for message_id in new_ids:
+    while True:
+        if candidates_scanned >= CANDIDATE_SCAN_CAP:
+            has_more = True
+            break
+
         try:
-            email = get_message_summary(access_token, message_id)
+            page_ids, page_token = list_message_ids_page(
+                access_token, max_results=LIST_PAGE_SIZE, page_token=page_token
+            )
         except requests.RequestException:
-            continue  # leave unprocessed, pick it up on the next sync
+            if candidates_scanned == 0:
+                return jsonify({"error": "Could not reach Gmail"}), 502
+            # A later page failed after earlier pages already made real
+            # progress - commit what's done and report it as partial rather
+            # than discarding processed markers and updates already applied.
+            has_more = True
+            break
 
-        if email.get("list_unsubscribe") and not is_ats_sender(email["sender"]):
-            db.session.add(
-                ProcessedEmail(user_id=user.id, gmail_message_id=message_id, thread_id=email.get("thread_id"))
-            )
-            skipped += 1
-            continue
+        candidates_scanned += len(page_ids)
 
-        thread_id = email.get("thread_id")
-        candidate_applications = applications
-        if thread_id:
-            # Thread id first - a rejection or interview invite usually
-            # replies in the same thread as the original confirmation, so if
-            # this thread already resolved to an application, narrow to just
-            # that one instead of leaving company+role to disambiguate. If
-            # the thread somehow links to more than one distinct
-            # application, don't guess which one with an arbitrary pick -
-            # fall back to the full candidate list.
-            linked_ids = {
-                row.application_id
-                for row in ProcessedEmail.query.filter_by(user_id=user.id, thread_id=thread_id)
-                .filter(ProcessedEmail.application_id.isnot(None))
-                .all()
-            }
-            if len(linked_ids) == 1:
-                matched = next((a for a in applications if a.id in linked_ids), None)
-                if matched:
-                    candidate_applications = [matched]
+        already_processed = {
+            pe.gmail_message_id
+            for pe in ProcessedEmail.query.filter_by(user_id=user.id)
+            .filter(ProcessedEmail.gmail_message_id.in_(page_ids))
+            .all()
+        }
+        new_ids = [m for m in page_ids if m not in already_processed and m not in seen_ids]
+        seen_ids.update(new_ids)
 
-        result = analyze_email(email, candidate_applications)
+        cap_hit = False
 
-        if result.auto_create:
-            # Re-verify against current state instead of blindly trusting
-            # the classifier's decision - a retried/duplicate notification
-            # for the same company+role must link to what already exists
-            # rather than creating a second row.
-            auto_create_match_text = f"{email['subject']} {email['snippet']} {email.get('body', '')}"
-            new_application, was_created = _find_or_create_application(
-                user.id, result.suggested_company, result.suggested_role, auto_create_match_text, applications
-            )
-            new_application.sync_updated_at = datetime.utcnow()
-            if was_created:
-                applications.append(new_application)  # so later emails in this batch can match it too
+        for message_id in new_ids:
+            if scanned >= MESSAGE_FETCH_CAP:
+                cap_hit = True
+                break
+            scanned += 1
+
+            try:
+                email = get_message_summary(access_token, message_id)
+            except requests.RequestException:
+                continue  # leave unprocessed, pick it up on the next sync
+
+            if email.get("list_unsubscribe") and not is_ats_sender(email["sender"]):
+                db.session.add(
+                    ProcessedEmail(user_id=user.id, gmail_message_id=message_id, thread_id=email.get("thread_id"))
+                )
+                skipped += 1
+                continue
+
+            if is_platform_sender(email["sender"]):
+                db.session.add(
+                    ProcessedEmail(user_id=user.id, gmail_message_id=message_id, thread_id=email.get("thread_id"))
+                )
+                skipped += 1
+                continue
+
+            if classifier_bound >= CLASSIFIER_BOUND_CAP:
+                cap_hit = True
+                break
+            classifier_bound += 1
+
+            thread_id = email.get("thread_id")
+            candidate_applications = applications
+            if thread_id:
+                # Thread id first - a rejection or interview invite usually
+                # replies in the same thread as the original confirmation, so
+                # if this thread already resolved to an application, narrow
+                # to just that one instead of leaving company+role to
+                # disambiguate. If the thread somehow links to more than one
+                # distinct application, don't guess which one with an
+                # arbitrary pick - fall back to the full candidate list.
+                linked_ids = {
+                    row.application_id
+                    for row in ProcessedEmail.query.filter_by(user_id=user.id, thread_id=thread_id)
+                    .filter(ProcessedEmail.application_id.isnot(None))
+                    .all()
+                }
+                if len(linked_ids) == 1:
+                    matched = next((a for a in applications if a.id in linked_ids), None)
+                    if matched:
+                        candidate_applications = [matched]
+
+            result = analyze_email(email, candidate_applications)
+
+            if result.auto_create:
+                # Re-verify against current state instead of blindly trusting
+                # the classifier's decision - a retried/duplicate notification
+                # for the same company+role must link to what already exists
+                # rather than creating a second row.
+                auto_create_match_text = f"{email['subject']} {email['snippet']} {email.get('body', '')}"
+                new_application, was_created = _find_or_create_application(
+                    user.id, result.suggested_company, result.suggested_role, auto_create_match_text, applications
+                )
+                new_application.sync_updated_at = datetime.utcnow()
+                if was_created:
+                    applications.append(new_application)  # so later emails in this batch can match it too
+                db.session.add(
+                    ProcessedEmail(
+                        user_id=user.id,
+                        gmail_message_id=message_id,
+                        thread_id=thread_id,
+                        application_id=new_application.id,
+                    )
+                )
+                updated.append(
+                    {
+                        "application_id": new_application.id,
+                        "company": new_application.company,
+                        "status": new_application.status,
+                    }
+                )
+                continue
+
+            resolved_application_id = result.application_id if (result.confident and result.application_id) else None
             db.session.add(
                 ProcessedEmail(
                     user_id=user.id,
                     gmail_message_id=message_id,
                     thread_id=thread_id,
-                    application_id=new_application.id,
+                    application_id=resolved_application_id,
                 )
             )
-            updated.append(
-                {
-                    "application_id": new_application.id,
-                    "company": new_application.company,
-                    "status": new_application.status,
-                }
+
+            application = (
+                next((a for a in applications if a.id == result.application_id), None)
+                if result.confident and result.application_id
+                else None
             )
-            continue
 
-        resolved_application_id = result.application_id if (result.confident and result.application_id) else None
-        db.session.add(
-            ProcessedEmail(
-                user_id=user.id,
-                gmail_message_id=message_id,
-                thread_id=thread_id,
-                application_id=resolved_application_id,
-            )
-        )
-
-        application = (
-            next((a for a in applications if a.id == result.application_id), None)
-            if result.confident and result.application_id
-            else None
-        )
-
-        if application:
-            changed = False
-            if result.suggested_role and application.role_title == "Unknown":
-                application.role_title = result.suggested_role
-                changed = True
-            if (
-                result.status
-                and application.status not in ("offer", "rejected")
-                and STATUS_RANK[result.status] >= STATUS_RANK[application.status]
-            ):
-                application.status = result.status
-                application.sync_updated_at = datetime.utcnow()
-                changed = True
-            if changed:
-                updated.append(
-                    {"application_id": application.id, "company": application.company, "status": application.status}
-                )
-            else:
-                skipped += 1
-        elif result.confident:
-            skipped += 1
-        else:
-            # Defensive against a race/retry creating the same review item
-            # twice - normal single-pass sync never gets here twice for one
-            # message (ProcessedEmail dedup already filters new_ids above),
-            # but a concurrent sync call or partial-batch retry shouldn't be
-            # able to violate the (user_id, gmail_message_id) uniqueness.
-            existing_item = EmailReviewItem.query.filter_by(
-                user_id=user.id, gmail_message_id=message_id
-            ).first()
-            if existing_item is None:
-                db.session.add(
-                    EmailReviewItem(
-                        user_id=user.id,
-                        gmail_message_id=message_id,
-                        subject=email["subject"],
-                        snippet=email["snippet"],
-                        sender=email["sender"],
-                        reason=result.reason,
-                        kind="new_application" if result.suggested_company else "ambiguous",
-                        suggested_company=result.suggested_company,
-                        suggested_role=result.suggested_role,
-                        candidate_application_ids=result.candidate_application_ids or [],
-                        suggested_status=result.suggested_status,
-                        reason_code=result.reason_code,
-                        thread_id=thread_id,
+            if application:
+                changed = False
+                if result.suggested_role and application.role_title == "Unknown":
+                    application.role_title = result.suggested_role
+                    changed = True
+                if (
+                    result.status
+                    and application.status not in ("offer", "rejected")
+                    and STATUS_RANK[result.status] >= STATUS_RANK[application.status]
+                ):
+                    application.status = result.status
+                    application.sync_updated_at = datetime.utcnow()
+                    changed = True
+                if changed:
+                    updated.append(
+                        {"application_id": application.id, "company": application.company, "status": application.status}
                     )
-                )
-            needs_review += 1
+                else:
+                    skipped += 1
+            elif result.confident:
+                skipped += 1
+            else:
+                # Defensive against a race/retry creating the same review
+                # item twice - normal single-pass sync never gets here twice
+                # for one message (ProcessedEmail dedup already filters new
+                # ids above), but a concurrent sync call or partial-batch
+                # retry shouldn't be able to violate the (user_id,
+                # gmail_message_id) uniqueness.
+                existing_item = EmailReviewItem.query.filter_by(
+                    user_id=user.id, gmail_message_id=message_id
+                ).first()
+                if existing_item is None:
+                    db.session.add(
+                        EmailReviewItem(
+                            user_id=user.id,
+                            gmail_message_id=message_id,
+                            subject=email["subject"],
+                            snippet=email["snippet"],
+                            sender=email["sender"],
+                            reason=result.reason,
+                            kind="new_application" if result.suggested_company else "ambiguous",
+                            suggested_company=result.suggested_company,
+                            suggested_role=result.suggested_role,
+                            candidate_application_ids=result.candidate_application_ids or [],
+                            suggested_status=result.suggested_status,
+                            reason_code=result.reason_code,
+                            thread_id=thread_id,
+                        )
+                    )
+                needs_review += 1
+
+        if cap_hit:
+            has_more = True
+            break
+
+        if not page_token:
+            break
 
     db.session.commit()
 
     return (
         jsonify(
             {
-                "scanned": len(new_ids),
+                "scanned": scanned,
+                "candidates_scanned": candidates_scanned,
                 "updated": updated,
                 "needs_review": needs_review,
                 "skipped": skipped,
+                "has_more": has_more,
             }
         ),
         200,

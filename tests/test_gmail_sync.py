@@ -1,7 +1,8 @@
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from sqlalchemy import text
 
 from app import db as _db
@@ -61,7 +62,7 @@ def test_sync_updates_application_on_confident_pattern_match(client, app, gmail_
         app_id = appn.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -95,7 +96,7 @@ def test_sync_fills_in_unknown_role_when_classifier_provides_one(
         app_id = appn.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -137,7 +138,7 @@ def test_sync_blocks_backward_status_even_if_result_suggests_it(client, app, gma
         app_id = appn.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={"id": "msg1", "subject": "Acme Corp", "sender": "hr@acme.com", "snippet": "thanks for applying"},
@@ -162,7 +163,7 @@ def test_sync_never_touches_terminal_status(client, app, gmail_connected_user, a
         app_id = appn.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={"id": "msg1", "subject": "Acme Corp", "sender": "hr@acme.com", "snippet": "whatever"},
@@ -180,7 +181,7 @@ def test_sync_never_touches_terminal_status(client, app, gmail_connected_user, a
 
 def test_sync_creates_review_item_when_not_confident(client, app, gmail_connected_user, auth_headers):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={"id": "msg1", "subject": "Random", "sender": "x@y.com", "snippet": "ambiguous content"},
@@ -200,7 +201,7 @@ def test_sync_creates_review_item_when_not_confident(client, app, gmail_connecte
 
 def test_sync_skips_silently_when_confidently_unrelated(client, app, gmail_connected_user, auth_headers):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={"id": "msg1", "subject": "Your receipt", "sender": "no-reply@store.com", "snippet": "shipped"},
@@ -223,7 +224,7 @@ def test_sync_skips_marketing_with_list_unsubscribe_from_non_ats_sender(
     client, app, gmail_connected_user, auth_headers
 ):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -251,7 +252,7 @@ def test_sync_does_not_header_skip_ats_sender_even_with_list_unsubscribe(
     client, app, gmail_connected_user, auth_headers
 ):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -285,7 +286,7 @@ def test_sync_dedups_already_processed_messages(client, app, gmail_connected_use
         _db.session.commit()
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch("app.gmail.get_message_summary") as mock_get:
         resp = client.post("/api/gmail/sync", headers=auth_headers)
 
@@ -495,7 +496,7 @@ def test_create_application_requires_auth(client):
 
 def test_sync_creates_review_item_with_new_application_kind(client, app, gmail_connected_user, auth_headers):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -529,7 +530,7 @@ def test_sync_creates_review_item_with_new_application_kind(client, app, gmail_c
 
 def test_sync_persists_thread_id(client, app, gmail_connected_user, auth_headers):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -562,7 +563,7 @@ def test_sync_persists_application_id_on_processed_email_for_confident_match(
         app_id = appn.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -589,7 +590,7 @@ def test_sync_does_not_persist_application_id_when_not_confident(
     client, app, gmail_connected_user, auth_headers
 ):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -623,7 +624,7 @@ def test_sync_narrows_to_thread_linked_application_on_next_email_same_thread(
         app1_id = appn1.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -651,7 +652,7 @@ def test_sync_narrows_to_thread_linked_application_on_next_email_same_thread(
         return EmailResult(application_id=app1_id, status="interviewing", confident=True, reason="matched")
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg2"]
+        "app.gmail.list_message_ids_page", return_value=(["msg2"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -685,7 +686,7 @@ def test_sync_passes_full_applications_when_thread_not_linked(
         return EmailResult(application_id=None, status=None, confident=False, reason="unsure")
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -736,7 +737,7 @@ def test_sync_does_not_narrow_when_thread_linked_to_multiple_applications(
         return EmailResult(application_id=None, status=None, confident=False, reason="unsure")
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg2"]
+        "app.gmail.list_message_ids_page", return_value=(["msg2"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -758,7 +759,7 @@ def test_sync_auto_creates_application_for_confirmed_new_employer(
     client, app, gmail_connected_user, auth_headers
 ):
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -815,7 +816,7 @@ def test_repeating_sync_does_not_duplicate_auto_created_application(
     )
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -835,7 +836,7 @@ def test_repeating_sync_does_not_duplicate_auto_created_application(
     # same company. Must link to the application already created, not
     # create a second one.
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg2"]
+        "app.gmail.list_message_ids_page", return_value=(["msg2"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -868,7 +869,7 @@ def test_sync_sets_sync_updated_at_on_status_update(client, app, gmail_connected
         app_id = appn.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -898,7 +899,7 @@ def test_manual_status_edit_clears_sync_updated_at(client, app, gmail_connected_
         app_id = appn.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={"id": "msg1", "subject": "Acme Corp interview", "sender": "hr@acme.com", "snippet": "interview"},
@@ -1129,7 +1130,7 @@ def test_sync_persists_candidates_status_reason_thread_on_ambiguous_item(
         app1_id, app2_id = app1.id, app2.id
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -1176,7 +1177,7 @@ def test_sync_review_item_creation_is_idempotent_against_existing(
         _db.session.commit()
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
-        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
     ), patch(
         "app.gmail.get_message_summary",
         return_value={
@@ -1600,3 +1601,359 @@ def test_list_review_items_expands_only_owned_candidates_and_filters_deleted(
     assert len(items) == 1
     candidate_ids = {c["id"] for c in items[0]["candidates"]}
     assert candidate_ids == {owned_id}
+
+
+# ---------- Phase 5: pagination and safety caps ----------
+
+
+def _plain_email(message_id, sender="hr@acme.com"):
+    return {
+        "id": message_id,
+        "subject": f"Subject {message_id}",
+        "sender": sender,
+        "snippet": "snippet",
+        "body": "body",
+    }
+
+
+def _junk_email(message_id):
+    return {
+        "id": message_id,
+        "subject": "Newsletter",
+        "sender": "newsletter@marketing.example.com",
+        "snippet": "junk",
+        "body": "junk",
+        "list_unsubscribe": "<mailto:unsub@marketing.example.com>",
+    }
+
+
+def _platform_email(message_id):
+    return {
+        "id": message_id,
+        "subject": "New jobs for you",
+        "sender": "alerts@linkedin.com",
+        "snippet": "job alert",
+        "body": "job alert",
+    }
+
+
+REVIEW_RESULT = EmailResult(application_id=None, status=None, confident=False, reason="needs a human look")
+
+
+def test_sync_pages_past_first_50_to_find_older_unprocessed_mail(client, app, gmail_connected_user, auth_headers):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", side_effect=[(["msg1"], "token2"), (["msg2"], None)]
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["scanned"] == 2
+    assert data["candidates_scanned"] == 2
+    assert data["needs_review"] == 2
+    assert data["has_more"] is False
+
+    with app.app_context():
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 1
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg2").count() == 1
+
+
+def test_sync_list_unsubscribe_junk_does_not_consume_classifier_cap(client, app, gmail_connected_user, auth_headers):
+    junk_ids = [f"junk{i}" for i in range(30)]
+    all_ids = junk_ids + ["real1"]
+
+    def fake_summary(token, message_id):
+        return _junk_email(message_id) if message_id.startswith("junk") else _plain_email(message_id)
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(all_ids, None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=fake_summary
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ) as mock_analyze:
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["scanned"] == 31
+    assert data["skipped"] == 30
+    assert data["needs_review"] == 1
+    assert data["has_more"] is False
+    assert mock_analyze.call_count == 1
+
+
+def test_sync_platform_sender_skips_do_not_consume_classifier_cap(client, app, gmail_connected_user, auth_headers):
+    platform_ids = [f"platform{i}" for i in range(25)]
+    all_ids = platform_ids + ["real1"]
+
+    def fake_summary(token, message_id):
+        return _platform_email(message_id) if message_id.startswith("platform") else _plain_email(message_id)
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(all_ids, None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=fake_summary
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ) as mock_analyze:
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["scanned"] == 26
+    assert data["skipped"] == 25
+    assert data["needs_review"] == 1
+    assert data["has_more"] is False
+    assert mock_analyze.call_count == 1
+
+
+def test_sync_classifier_bound_cap_stops_at_exactly_twenty(client, app, gmail_connected_user, auth_headers):
+    ids = [f"msg{i}" for i in range(25)]
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(ids, None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ) as mock_analyze:
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert mock_analyze.call_count == 20
+    assert data["needs_review"] == 20
+    assert data["has_more"] is True
+
+
+def test_sync_message_fetch_cap_stops_cleanly(client, app, gmail_connected_user, auth_headers):
+    ids = [f"msg{i}" for i in range(10)]
+
+    with patch("app.gmail.MESSAGE_FETCH_CAP", 5), patch(
+        "app.gmail.refresh_access_token", return_value="fake-access-token"
+    ), patch(
+        "app.gmail.list_message_ids_page", return_value=(ids, None)
+    ) as mock_list, patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ) as mock_get, patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["scanned"] == 5
+    assert data["has_more"] is True
+    assert mock_get.call_count == 5
+    assert mock_list.call_count == 1  # fetch cap stopped before another list page was even needed
+
+
+def test_sync_candidate_scan_cap_stops_cleanly(client, app, gmail_connected_user, auth_headers):
+    page1_ids = [f"msg{i}" for i in range(10)]
+    page2_ids = [f"msg{i}" for i in range(10, 20)]
+
+    with patch("app.gmail.CANDIDATE_SCAN_CAP", 10), patch(
+        "app.gmail.refresh_access_token", return_value="fake-access-token"
+    ), patch(
+        "app.gmail.list_message_ids_page", side_effect=[(page1_ids, "token2"), (page2_ids, None)]
+    ) as mock_list, patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["candidates_scanned"] == 10
+    assert data["scanned"] == 10
+    assert data["has_more"] is True
+    assert mock_list.call_count == 1  # cap hit before page 2 was ever requested
+
+
+def test_sync_no_next_page_token_ends_normally(client, app, gmail_connected_user, auth_headers):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1", "msg2"], None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["has_more"] is False
+    assert data["scanned"] == 2
+
+
+def test_sync_duplicate_ids_across_pages_fetched_and_classified_once(
+    client, app, gmail_connected_user, auth_headers
+):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page",
+        side_effect=[(["msg1", "msg2"], "token2"), (["msg2", "msg3"], None)],
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ) as mock_get, patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ) as mock_analyze:
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["scanned"] == 3  # msg1, msg2, msg3 - msg2 only once despite appearing on both pages
+    assert mock_analyze.call_count == 3
+    fetched_ids = [call.args[1] for call in mock_get.call_args_list]
+    assert sorted(fetched_ids) == ["msg1", "msg2", "msg3"]
+
+
+def test_sync_never_refetches_already_processed_ids(client, app, gmail_connected_user, auth_headers):
+    with app.app_context():
+        _db.session.add(ProcessedEmail(user_id=gmail_connected_user, gmail_message_id="msg1"))
+        _db.session.commit()
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1", "msg2"], None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ) as mock_get, patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    assert resp.get_json()["scanned"] == 1
+    assert mock_get.call_count == 1
+    assert mock_get.call_args.args[1] == "msg2"
+
+
+def test_sync_failed_fetch_remains_unprocessed_and_retryable(client, app, gmail_connected_user, auth_headers):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=requests.RequestException("boom")
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["scanned"] == 1  # attempt counted
+    with app.app_context():
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 0
+
+    # Retry: this time the fetch succeeds, and msg1 is picked up since it
+    # was never marked processed.
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp2 = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp2.status_code == 200
+    assert resp2.get_json()["needs_review"] == 1
+    with app.app_context():
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 1
+
+
+def test_sync_later_page_failure_preserves_earlier_progress_without_duplicates(
+    client, app, gmail_connected_user, auth_headers
+):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page",
+        side_effect=[(["msg1"], "token2"), requests.RequestException("boom")],
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["needs_review"] == 1
+    assert data["has_more"] is True
+    with app.app_context():
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 1
+
+    # Retry: page 1 now returns the same msg1 (already processed, filtered
+    # out) followed by a new msg2 on a successful page 2 - no duplicate for
+    # msg1, and msg2 gets processed cleanly.
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page",
+        side_effect=[(["msg1"], "token2"), (["msg2"], None)],
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", return_value=REVIEW_RESULT
+    ):
+        resp2 = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp2.status_code == 200
+    data2 = resp2.get_json()
+    assert data2["needs_review"] == 1  # only msg2 this time
+    assert data2["has_more"] is False
+    with app.app_context():
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 1  # still just one row
+        assert ProcessedEmail.query.filter_by(gmail_message_id="msg2").count() == 1
+
+
+def test_sync_first_page_failure_with_no_progress_returns_error(client, app, gmail_connected_user, auth_headers):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", side_effect=requests.RequestException("boom")
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 502
+
+
+def test_sync_auto_create_in_earlier_page_matches_later_email_same_sync(
+    client, app, gmail_connected_user, auth_headers
+):
+    def fake_analyze(email, applications):
+        if email["id"] == "msg1":
+            return EmailResult(
+                application_id=None,
+                status="applied",
+                confident=True,
+                reason="new application confirmation",
+                suggested_company="NovaCloud",
+                suggested_role="Data Analyst",
+                auto_create=True,
+            )
+        # msg2, on page 2: the application auto-created from msg1 (on page
+        # 1) must already be in this candidate list for a real classifier
+        # to have matched it - this stands in for that match.
+        novacloud = next(a for a in applications if a.company == "NovaCloud")
+        return EmailResult(
+            application_id=novacloud.id,
+            status="interviewing",
+            confident=True,
+            reason="interview invite for the same company/role",
+        )
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", side_effect=[(["msg1"], "token2"), (["msg2"], None)]
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid, sender="hr@novacloud.com")
+    ), patch(
+        "app.gmail.analyze_email", side_effect=fake_analyze
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert len(data["updated"]) == 2
+
+    with app.app_context():
+        apps = Application.query.filter_by(user_id=gmail_connected_user, company="NovaCloud").all()
+        assert len(apps) == 1  # the second email updated the one auto-created in the first page
+        assert apps[0].status == "interviewing"
