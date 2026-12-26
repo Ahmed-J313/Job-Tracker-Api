@@ -7,4 +7,4 @@ __pycache__/
 instance/
 data/
 *.egg-info/
-tests/eval_cases.json
+tests/eval_cases*.json
