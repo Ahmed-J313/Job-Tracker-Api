@@ -1373,6 +1373,7 @@ def test_assign_retry_is_idempotent(client, app, user, auth_headers):
         appn = Application(user_id=user, company="Globex", role_title="Engineer", status="applied")
         other_app = Application(user_id=user, company="Initrode", role_title="Analyst", status="applied")
         _db.session.add_all([appn, other_app])
+        _db.session.add(ProcessedEmail(user_id=user, gmail_message_id="m1", thread_id="t1"))
         _db.session.commit()
         item = EmailReviewItem(
             user_id=user,
@@ -1393,8 +1394,10 @@ def test_assign_retry_is_idempotent(client, app, user, auth_headers):
     assert resp1.status_code == 200
     assert resp1.get_json()["application"]["status"] == "interviewing"
 
-    # Retry/double-click with a DIFFERENT application_id - must not reapply
-    # or move the assignment, since the item is already resolved.
+    # Retry/double-click with a DIFFERENT application_id - must not reapply,
+    # move the assignment, change status, or re-link the processed-email
+    # thread, since the item is already resolved. It must keep the FIRST
+    # resolution across every one of those dimensions.
     resp2 = client.post(
         f"/api/gmail/review-items/{item_id}/assign",
         headers=auth_headers,
@@ -1402,10 +1405,15 @@ def test_assign_retry_is_idempotent(client, app, user, auth_headers):
     )
     assert resp2.status_code == 200
     assert resp2.get_json()["application"]["id"] == app_id
+    assert resp2.get_json()["review_item"]["selected_application_id"] == app_id
 
     with app.app_context():
         other = _db.session.get(Application, other_app_id)
         assert other.status == "applied"  # untouched by the retried request
+        item = _db.session.get(EmailReviewItem, item_id)
+        assert item.selected_application_id == app_id
+        pe = ProcessedEmail.query.filter_by(gmail_message_id="m1").first()
+        assert pe.application_id == app_id  # thread link still points at the first resolution, not the retry
 
 
 def test_assign_requires_auth(client):
@@ -1480,6 +1488,49 @@ def test_create_application_rejects_invalid_status(client, app, user, auth_heade
         json={"status": "ghosted"},
     )
     assert resp.status_code == 400
+
+
+def test_create_application_terminal_reapplication_does_not_reopen_or_move_backward(
+    client, app, user, auth_headers
+):
+    # _find_or_create_application's dedupe can still resolve to the existing
+    # terminal record (the role is explicitly named in the match text) -
+    # when it does, the endpoint must never write the suggested/edited
+    # status onto that terminal application, regardless of what status was
+    # requested.
+    with app.app_context():
+        terminal_app = Application(
+            user_id=user, company="Quantum Robotics", role_title="Mechanical Engineer", status="rejected"
+        )
+        _db.session.add(terminal_app)
+        _db.session.commit()
+        terminal_id = terminal_app.id
+
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            subject="Quantum Robotics application",
+            snippet="thanks for applying again",
+            reason="possible reapplication after terminal",
+            kind="new_application",
+            suggested_company="Quantum Robotics",
+            suggested_role="Mechanical Engineer",
+            candidate_application_ids=[terminal_id],
+            suggested_status="applied",
+            reason_code="terminal_reapplication",
+        )
+        _db.session.add(item)
+        _db.session.commit()
+        item_id = item.id
+
+    resp = client.post(f"/api/gmail/review-items/{item_id}/create-application", headers=auth_headers)
+    assert resp.status_code == 201
+
+    with app.app_context():
+        terminal_app = _db.session.get(Application, terminal_id)
+        assert terminal_app.status == "rejected"  # never moved backward/reopened
+        all_apps = Application.query.filter_by(user_id=user, company="Quantum Robotics").all()
+        assert len(all_apps) == 1  # no duplicate created either
 
 
 def test_bulk_dismiss_only_affects_owned_unresolved_items(client, app, user, other_user, auth_headers):
