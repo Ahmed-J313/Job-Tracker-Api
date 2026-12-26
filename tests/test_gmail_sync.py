@@ -84,6 +84,48 @@ def test_sync_updates_application_on_confident_pattern_match(client, app, gmail_
         assert ProcessedEmail.query.filter_by(gmail_message_id="msg1").count() == 1
 
 
+def test_sync_fills_in_unknown_role_when_classifier_provides_one(
+    client, app, gmail_connected_user, auth_headers
+):
+    with app.app_context():
+        appn = Application(user_id=gmail_connected_user, company="Noom", role_title="Unknown", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "subject": "Your Noom interview",
+            "sender": "no-reply@noom.com",
+            "snippet": "interview",
+            "body": "We'd like to schedule an interview for the Backend Engineer role at Noom.",
+        },
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=app_id,
+            status="interviewing",
+            confident=True,
+            reason="interview invite naming the role",
+            suggested_role="Backend Engineer",
+        ),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert len(data["updated"]) == 1
+
+    with app.app_context():
+        appn = _db.session.get(Application, app_id)
+        assert appn.role_title == "Backend Engineer"
+        assert appn.status == "interviewing"
+
+
 def test_sync_blocks_backward_status_even_if_result_suggests_it(client, app, gmail_connected_user, auth_headers):
     with app.app_context():
         appn = Application(
@@ -756,6 +798,65 @@ def test_sync_auto_creates_application_for_confirmed_new_employer(
 
         pe = ProcessedEmail.query.filter_by(gmail_message_id="msg1").first()
         assert pe.application_id == app_id
+
+
+def test_repeating_sync_does_not_duplicate_auto_created_application(
+    client, app, gmail_connected_user, auth_headers
+):
+    fake_result = EmailResult(
+        application_id=None,
+        status="applied",
+        confident=True,
+        reason="confirmation",
+        suggested_company="Stripe",
+        suggested_role="Software Engineer",
+        auto_create=True,
+    )
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg1"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg1",
+            "thread_id": "thread-stripe",
+            "subject": "Thanks for applying to Stripe!",
+            "sender": "no-reply@stripe.com",
+            "snippet": "received",
+            "body": "received",
+        },
+    ), patch("app.gmail.analyze_email", return_value=fake_result):
+        resp1 = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp1.status_code == 200
+
+    # A second sync with a DIFFERENT message - simulating a retried or
+    # duplicate notification - but the same auto-create decision for the
+    # same company. Must link to the application already created, not
+    # create a second one.
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_recent_message_ids", return_value=["msg2"]
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg2",
+            "thread_id": "thread-stripe",
+            "subject": "Thanks for applying to Stripe!",
+            "sender": "no-reply@stripe.com",
+            "snippet": "received",
+            "body": "received",
+        },
+    ), patch("app.gmail.analyze_email", return_value=fake_result):
+        resp2 = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp2.status_code == 200
+
+    with app.app_context():
+        apps = Application.query.filter_by(user_id=gmail_connected_user, company="Stripe").all()
+        assert len(apps) == 1
+
+        pe1 = ProcessedEmail.query.filter_by(gmail_message_id="msg1").first()
+        pe2 = ProcessedEmail.query.filter_by(gmail_message_id="msg2").first()
+        assert pe1.application_id == apps[0].id
+        assert pe2.application_id == apps[0].id
 
 
 def test_sync_sets_sync_updated_at_on_status_update(client, app, gmail_connected_user, auth_headers):

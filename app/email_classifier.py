@@ -144,15 +144,22 @@ APPLICATION_RECEIVED_PHRASES = (
 INCOMPLETE_APPLICATION_PHRASES = (
     "saved a draft",
     "saved your draft",
+    "saved your progress",
     "complete and submit your",
     "continue your application",
     "complete your application",
+    "complete the remaining questions",
     "finish your application",
+    "resume your application",
+    "pick up where you left off",
+    "almost done applying",
+    "did not get to the end",
     "application is incomplete",
     "incomplete application",
     "not yet submitted",
     "haven't submitted your application",
     "reminder to submit your application",
+    "unfinished application",
 )
 
 # These always win over the incomplete-application phrases above - real
@@ -169,10 +176,12 @@ PIPELINE_PROGRESS_OVERRIDE_PHRASES = (
 EXPLICIT_DRAFT_PHRASES = (
     "saved a draft",
     "saved your draft",
+    "saved your progress",
     "not yet submitted",
     "haven't submitted",
     "application is incomplete",
     "incomplete application",
+    "unfinished application",
 )
 
 
@@ -250,9 +259,16 @@ def _match_role(text, candidates):
     if len(role_matched) == 1:
         return role_matched[0], "matched"
     if len(candidates) == 1:
-        # Role unstated and only one application for this company - nothing
-        # contradicts it, so it's the match.
-        return candidates[0], "matched"
+        candidate = candidates[0]
+        if candidate.status in ("offer", "rejected"):
+            # The one record for this company is already closed out and
+            # nothing in the text actually ties back to it - don't assume
+            # a reapplication to the closed role when this could just as
+            # easily be a different, new role at the same company.
+            return None, "no_match"
+        # Role unstated and only one ACTIVE application for this company -
+        # nothing contradicts it, so it's the match.
+        return candidate, "matched"
     return None, "ambiguous"
 
 
@@ -294,10 +310,13 @@ class EmailAnalysis(BaseModel):
     suggest_new_application: bool
     suggested_company: Optional[str]
     suggested_role: Optional[str]
+    mentions_multiple_roles: bool
     is_noise: bool
     noise_confidence: Literal["high", "medium", "low"]
     is_incomplete_application: bool
     incomplete_application_confidence: Literal["high", "medium", "low"]
+    is_unmappable_update: bool
+    unmappable_update_confidence: Literal["high", "medium", "low"]
     reason: str
 
 
@@ -340,13 +359,15 @@ Body: {body}
 Applications on file (id: company - role - current status):
 {application_list}
 
-Status changes only ever move forward: applied -> interviewing -> offer OR rejected. Never suggest moving an application backward, and never suggest a status change for an application that's already offer or rejected.
+Status changes only ever move forward: applied -> interviewing -> offer OR rejected. Never suggest moving an application backward, and never suggest a status change for an application that's already offer or rejected - but if the email is a fresh application-received confirmation for that same employer/role despite the record already being closed out, still report status as "applied" (that's a signal of a possible reapplication, which the system handles separately) rather than suppressing it to null.
 
-If this doesn't match any application on file, decide separately whether it represents a real hiring-process touchpoint with a specific employer not on file - an application confirmation, an interview invite or scheduled interview, a rejection, an offer, or an employer-hosted event/info session the person registered for - as opposed to something that isn't tied to a specific employer's hiring process (a job platform/board notification, a newsletter, a job alert digest, or recruiter cold outreach).
+If this doesn't match any application on file, decide separately whether it represents a real hiring-process touchpoint with a specific employer not on file - an application confirmation, an interview invite or scheduled interview, a rejection, an offer, or an event/info session the person has personally registered for or been invited to as part of an application already in progress - as opposed to something that isn't tied to a specific employer's hiring process (a job platform/board notification, a newsletter, a job alert digest, a generic/broadly-advertised hiring event, open house, or workshop invitation that merely invites the reader to register, or recruiter cold outreach). A recruiter describing a concrete action they've already taken on this person's behalf (e.g. submitted their profile to a client) is a real touchpoint even if the employer isn't named yet - don't suggest a new application for it (the employer is unknown), but it is job-related and not noise. Conversely, a recruiter pitching a potential opportunity who explicitly says no action has been taken yet (e.g. "I haven't submitted you for anything yet") is cold outreach, not a touchpoint, even when they name a specific employer and role.
 
-Separately, judge whether this email itself is noise: a newsletter, a job-alert digest, a job platform/board notification, generic recruiting marketing, or recruiter cold outreach - including a marketing follow-up that references a prior application (e.g. "thanks again for applying") while its primary purpose is promoting more jobs, a search tool, or a newsletter. Judge by the email's PRIMARY purpose, not merely whether it mentions an application. An application confirmation, interview, assessment, rejection, offer, a specific employer's event/info session, or mail you're genuinely unsure about is never noise - only mark it noise when you're confident it's one of those categories and nothing else.
+Separately, judge whether this email itself is noise: a newsletter, a job-alert digest, a job platform/board notification, generic recruiting marketing, a generic/broadly-advertised hiring event or workshop invitation, or recruiter cold outreach pitching their service - including a marketing follow-up that references a prior application (e.g. "thanks again for applying") while its primary purpose is promoting more jobs, a search tool, or a newsletter. Judge by the email's PRIMARY purpose, not merely whether it mentions an application. An application confirmation, interview, assessment, rejection, offer, an event the person is personally registered for or invited to as part of an existing application, a recruiter describing a concrete action already taken on this person's behalf, or mail you're genuinely unsure about is never noise - only mark it noise when you're confident it's one of the marketing/outreach categories above and nothing else.
 
-Also judge separately whether this is a saved-draft or incomplete-application reminder: "complete/continue/finish your application", "your application is incomplete", "not yet submitted", or a reminder to submit. This is never true for an actual received/submitted confirmation, an interview or assessment step (HireVue, a virtual job tryout, "complete your assessment", a "next step" in the process), a rejection, or an offer.
+Also judge separately whether this is a saved-draft or incomplete-application reminder: "complete/continue/finish your application", "saved your progress", "almost done applying", "resume where you left off", "your application is incomplete", "not yet submitted", or a reminder to submit or finish. This is never true for an actual received/submitted confirmation, an interview or assessment step (HireVue, a virtual job tryout, "complete your assessment", a "next step" in the process), a rejection, or an offer. An incomplete/unsubmitted application is never a candidate for suggest_new_application either, even if it names a different role than one already on file for that employer - nothing has actually been submitted, so there is nothing yet to track.
+
+Finally, if this matches an application on file but describes something that doesn't fit the applied/interviewing/offer/rejected status model - a withdrawal, an interview cancellation or rescheduling, or an explicit delay (e.g. "taking longer than expected," a pushed-back timeline, a promise to follow up again later) with no decision yet - set status to null (never repeat the application's current status as if it were newly confirmed) and flag is_unmappable_update true, so a person can see it instead of it being silently treated as nothing happened. This is never true for a routine "still reviewing, nothing new" confirmation or receipt that states no delay or revised timeline and has genuinely nothing to report.
 
 Respond with:
 - is_job_related: true only if this is clearly about one of these applications or the person's job search
@@ -354,13 +375,16 @@ Respond with:
 - application_match_confidence: how confident you are in that match
 - status: what this email signals about status, or null if it doesn't indicate one
 - status_confidence: how confident you are in that status signal
-- suggest_new_application: true only if application_id is null AND this is a real hiring-process touchpoint with a specific employer not on file (application confirmation, interview, rejection, offer, or a hiring event/info session) - false for job platforms/boards, newsletters, job alerts, marketing follow-ups, recruiter cold outreach, or a saved-draft/incomplete-application reminder
+- suggest_new_application: true only if application_id is null AND this is a real hiring-process touchpoint with a specific employer not on file (application confirmation, interview, rejection, offer, or a hiring event/info session the person is personally registered for or invited to) - false for job platforms/boards, newsletters, job alerts, marketing follow-ups, generic/broadly-advertised event or workshop invitations, recruiter cold outreach, or a saved-draft/incomplete-application reminder
 - suggested_company: if suggest_new_application is true, the actual employer's name - never an ATS/recruiting platform vendor (Oracle, Workday, Greenhouse, Lever, Ashby, SmartRecruiters, iCIMS, Taleo, Dayforce, Modern Hire/HireVue, Jobvite, ApplyToJob) even if that's who the email was sent through - if the real employer can't be identified from the subject, body, or sender display name, leave this null and set suggest_new_application to false
-- suggested_role: if suggest_new_application is true, your best guess at the role/title mentioned, or "Unknown" if it's not stated - otherwise null
-- is_noise: true only if this is a newsletter, job-alert digest, job platform/board notification, generic recruiting marketing, a marketing follow-up, or recruiter cold outreach - never true for a confirmation, interview, assessment, rejection, offer, a specific employer's event, or anything you're genuinely unsure about
+- suggested_role: if a SPECIFIC role/title for this employer is clearly named anywhere in the email, your best guess at it - this applies whether or not it matches an existing application (a matched application's role might only be learned from a later email), not just when suggest_new_application is true - null if no role is stated, if more than one role is mentioned without saying which one applies, or if you're otherwise not confident of a single specific role - never invent or default to "Unknown" yourself, just leave it null
+- mentions_multiple_roles: true only if the email explicitly names more than one specific role/position with this same employer without making clear which single one this particular message is about (e.g. "your applications for X and Y") - false if only one role is named, or if no specific role is named at all
+- is_noise: true only if this is a newsletter, job-alert digest, job platform/board notification, generic recruiting marketing, a marketing follow-up, a generic/broadly-advertised hiring event or workshop invitation, or recruiter cold outreach pitching their service - never true for a confirmation, interview, assessment, rejection, offer, an event the person is personally registered for or invited to, a recruiter describing a concrete action already taken on this person's behalf, or anything you're genuinely unsure about
 - noise_confidence: how confident you are in that is_noise judgment
 - is_incomplete_application: true only for a saved-draft or not-yet-submitted application reminder - never true for a confirmation, an interview/assessment step, a rejection, or an offer
 - incomplete_application_confidence: how confident you are in that is_incomplete_application judgment
+- is_unmappable_update: true only if this matches an application on file and describes a withdrawal, interview cancellation/rescheduling, or indefinite delay/no-decision update that doesn't fit the status model - false for a routine "still reviewing, nothing new" message or anything that does fit a status
+- unmappable_update_confidence: how confident you are in that is_unmappable_update judgment
 - reason: one sentence explaining your reasoning"""
 
     try:
@@ -393,6 +417,22 @@ def _is_reapplication_after_terminal(application, status):
     # record silently would be wrong, so this always needs a human/new-app
     # decision instead.
     return status == "applied" and application.status in ("offer", "rejected")
+
+
+def _is_unmappable_update(analysis, status):
+    # A withdrawal, interview cancellation, or indefinite delay touches a
+    # known application but doesn't fit applied/interviewing/offer/rejected -
+    # that's worth a human look, not a silent "nothing changed" skip.
+    return status is None and analysis.is_unmappable_update and analysis.unmappable_update_confidence == "high"
+
+
+def _role_fill(application, analysis):
+    # The application's role was never known at creation time - now that a
+    # later email confidently names one, fill it in rather than leaving it
+    # stuck as "Unknown" forever. Never overwrites a role already on file.
+    if application.role_title == "Unknown" and analysis.suggested_role:
+        return analysis.suggested_role
+    return None
 
 
 def analyze_email(email, applications):
@@ -483,11 +523,23 @@ def analyze_email(email, applications):
                             suggested_company=analysis.suggested_company,
                             suggested_role=analysis.suggested_role or "Unknown",
                         )
+                    if _is_unmappable_update(analysis, status):
+                        return EmailResult(None, None, False, analysis.reason)
+                    # The existing record's role was never known - now that
+                    # a later email confidently names one, fill it in rather
+                    # than leaving it stuck as "Unknown" forever. _match_role
+                    # already ruled out this being a separate role/requisition
+                    # before we got here.
+                    role_fill = _role_fill(matched_app, analysis)
                     if status is None:
                         return EmailResult(
-                            matched_app.id, None, True, "Matched to an application, but no status change was signaled."
+                            matched_app.id,
+                            None,
+                            True,
+                            "Matched to an application, but no status change was signaled.",
+                            suggested_role=role_fill,
                         )
-                    return EmailResult(matched_app.id, status, True, analysis.reason)
+                    return EmailResult(matched_app.id, status, True, analysis.reason, suggested_role=role_fill)
                 # outcome == "no_match" - a genuinely different role for an
                 # employer already on file, falls through to the
                 # auto-create-or-suggest decision below like any other new
@@ -497,10 +549,13 @@ def analyze_email(email, applications):
             # clearly different role. Auto-create only for an explicit,
             # confident submitted/received confirmation (status is only
             # ever "applied" here with high confidence, by construction
-            # above) - an interview, rejection, or offer signal for an
-            # employer not on file stays a suggestion rather than an
-            # auto-create, until this has more real-world mileage.
-            if status == "applied":
+            # above) for a single, specific role - "Unknown" is a fine
+            # placeholder when the email simply never states a role, but a
+            # confirmation that names more than one role for this employer
+            # without saying which one applies stays a suggestion instead,
+            # since auto-creating would only capture one of them (or the
+            # wrong one).
+            if status == "applied" and not analysis.mentions_multiple_roles:
                 return EmailResult(
                     None,
                     status,
@@ -540,7 +595,17 @@ def analyze_email(email, applications):
             suggested_role=application.role_title,
         )
 
-    if status is None:
-        return EmailResult(application.id, None, True, "Matched to an application, but no status change was signaled.")
+    if _is_unmappable_update(analysis, status):
+        return EmailResult(None, None, False, analysis.reason)
 
-    return EmailResult(application.id, status, True, analysis.reason)
+    role_fill = _role_fill(application, analysis)
+    if status is None:
+        return EmailResult(
+            application.id,
+            None,
+            True,
+            "Matched to an application, but no status change was signaled.",
+            suggested_role=role_fill,
+        )
+
+    return EmailResult(application.id, status, True, analysis.reason, suggested_role=role_fill)

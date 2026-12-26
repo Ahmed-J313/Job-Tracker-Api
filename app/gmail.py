@@ -229,16 +229,17 @@ def sync():
         result = analyze_email(email, candidate_applications)
 
         if result.auto_create:
-            new_application = Application(
-                user_id=user.id,
-                company=result.suggested_company,
-                role_title=result.suggested_role or "Unknown",
-                status="applied",
-                sync_updated_at=datetime.utcnow(),
+            # Re-verify against current state instead of blindly trusting
+            # the classifier's decision - a retried/duplicate notification
+            # for the same company+role must link to what already exists
+            # rather than creating a second row.
+            auto_create_match_text = f"{email['subject']} {email['snippet']} {email.get('body', '')}"
+            new_application, was_created = _find_or_create_application(
+                user.id, result.suggested_company, result.suggested_role, auto_create_match_text, applications
             )
-            db.session.add(new_application)
-            db.session.flush()  # populate new_application.id for the backfill below
-            applications.append(new_application)  # so later emails in this batch can match it too
+            new_application.sync_updated_at = datetime.utcnow()
+            if was_created:
+                applications.append(new_application)  # so later emails in this batch can match it too
             db.session.add(
                 ProcessedEmail(
                     user_id=user.id,
@@ -248,7 +249,11 @@ def sync():
                 )
             )
             updated.append(
-                {"application_id": new_application.id, "company": new_application.company, "status": "applied"}
+                {
+                    "application_id": new_application.id,
+                    "company": new_application.company,
+                    "status": new_application.status,
+                }
             )
             continue
 
@@ -262,18 +267,31 @@ def sync():
             )
         )
 
-        if result.confident and result.application_id and result.status:
-            application = next((a for a in applications if a.id == result.application_id), None)
+        application = (
+            next((a for a in applications if a.id == result.application_id), None)
+            if result.confident and result.application_id
+            else None
+        )
+
+        if application:
+            changed = False
+            if result.suggested_role and application.role_title == "Unknown":
+                application.role_title = result.suggested_role
+                changed = True
             if (
-                application
+                result.status
                 and application.status not in ("offer", "rejected")
                 and STATUS_RANK[result.status] >= STATUS_RANK[application.status]
             ):
                 application.status = result.status
                 application.sync_updated_at = datetime.utcnow()
+                changed = True
+            if changed:
                 updated.append(
-                    {"application_id": application.id, "company": application.company, "status": result.status}
+                    {"application_id": application.id, "company": application.company, "status": application.status}
                 )
+            else:
+                skipped += 1
         elif result.confident:
             skipped += 1
         else:
