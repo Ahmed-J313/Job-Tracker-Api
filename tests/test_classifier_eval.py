@@ -11,10 +11,16 @@ interview invite, platform noise, new-application confirmation, ambiguous
 newsletter). Ahmed will add ~45 more pulled from his real inbox - just append
 to EVAL_CASES, each one runs as its own pass/fail test case.
 
-There's a second, larger set below (test_classifier_eval_real_mail) that loads
-tests/eval_cases.json - real, anonymized mail Ahmed pulled from his own inbox.
-That file is local-only (gitignored, never committed), so this test is skipped
-with an empty parameter set whenever it's absent - CI stays green without it.
+There are two larger sets below, both loaded from gitignored, local-only
+JSON files (never committed) with the same case shape - each test is skipped
+with an empty parameter set whenever its file is absent, so CI stays green
+without either of them:
+- test_classifier_eval_real_mail loads tests/eval_cases.json - real,
+  anonymized mail Ahmed pulled from his own inbox. This is the authoritative
+  eval; never repurpose this loader or path for another case set.
+- test_classifier_eval_tuning loads tests/eval_cases_expanded_tuning.json -
+  a larger synthetic set used to tune the classifier before it sees new real
+  mail.
 """
 
 import json
@@ -23,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from app.email_classifier import _normalize, analyze_email
+from app.email_classifier import EmailResult, _normalize, analyze_email
 
 requires_anthropic_key = pytest.mark.skipif(
     not os.environ.get("ANTHROPIC_API_KEY"),
@@ -31,6 +37,7 @@ requires_anthropic_key = pytest.mark.skipif(
 )
 
 REAL_MAIL_CASES_PATH = Path(__file__).parent / "eval_cases.json"
+TUNING_CASES_PATH = Path(__file__).parent / "eval_cases_expanded_tuning.json"
 
 ACTION_TO_KIND = {
     "create_application": "new_application",
@@ -40,10 +47,10 @@ ACTION_TO_KIND = {
 }
 
 
-def _load_real_mail_cases():
-    if not REAL_MAIL_CASES_PATH.exists():
+def _load_cases(path):
+    if not path.exists():
         return []
-    return json.loads(REAL_MAIL_CASES_PATH.read_text(encoding="utf-8"))["cases"]
+    return json.loads(path.read_text(encoding="utf-8"))["cases"]
 
 
 def _company_matches(a, b):
@@ -53,7 +60,8 @@ def _company_matches(a, b):
     return norm_a in norm_b or norm_b in norm_a
 
 
-REAL_MAIL_CASES = _load_real_mail_cases()
+REAL_MAIL_CASES = _load_cases(REAL_MAIL_CASES_PATH)
+TUNING_CASES = _load_cases(TUNING_CASES_PATH)
 
 
 class EvalApplication:
@@ -183,32 +191,24 @@ def test_classifier_eval(case):
         assert result.status == case["expected_status"]
 
 
-def _real_mail_case_id(case, index):
+def _labeled_case_id(case, index):
     label = case.get("expected_company") or case["expected_action"]
     return f"{index:02d}_{case['expected_action']}_{label}"
 
 
-@requires_anthropic_key
-@pytest.mark.parametrize(
-    "case",
-    REAL_MAIL_CASES,
-    ids=[_real_mail_case_id(c, i) for i, c in enumerate(REAL_MAIL_CASES)],
-)
-def test_classifier_eval_real_mail(case):
-    email = {
-        "subject": case["subject"],
-        "sender": case["sender"],
-        "snippet": case["body"][:200],
-        "body": case["body"],
-    }
-    applications = [
-        EvalApplication(i + 1, a["company"], a.get("role", ""), a["status"])
-        for i, a in enumerate(case["applications_on_file"])
-    ]
-
-    result = analyze_email(email, applications)
+def _assert_eval_case(case, applications, result):
     actual_kind = _actual_kind(result)
     expected_kind = ACTION_TO_KIND[case["expected_action"]]
+
+    # A pending suggestion still requires human approval before anything
+    # gets written, so it satisfies "review" even though the kind label
+    # differs - but it must never satisfy "create_application", which
+    # requires an actual auto-create decision, not a suggestion awaiting
+    # approval. This remap only ever helps the review case; a suggestion
+    # graded against create_application stays "new_application_suggestion"
+    # and correctly fails below.
+    if expected_kind == "review" and actual_kind == "new_application_suggestion":
+        actual_kind = "review"
 
     assert actual_kind == expected_kind, (
         f"expected action={case['expected_action']!r}, got {actual_kind!r} (reason: {result.reason!r})"
@@ -226,3 +226,69 @@ def test_classifier_eval_real_mail(case):
             f"got {matched.company if matched else None!r}"
         )
         assert result.status == case["expected_status"]
+
+
+def _eval_applications(case):
+    return [
+        EvalApplication(i + 1, a["company"], a.get("role", ""), a["status"])
+        for i, a in enumerate(case["applications_on_file"])
+    ]
+
+
+@requires_anthropic_key
+@pytest.mark.parametrize(
+    "case",
+    REAL_MAIL_CASES,
+    ids=[_labeled_case_id(c, i) for i, c in enumerate(REAL_MAIL_CASES)],
+)
+def test_classifier_eval_real_mail(case):
+    email = {
+        "subject": case["subject"],
+        "sender": case["sender"],
+        "snippet": case["body"][:200],
+        "body": case["body"],
+    }
+    applications = _eval_applications(case)
+    result = analyze_email(email, applications)
+    _assert_eval_case(case, applications, result)
+
+
+@requires_anthropic_key
+@pytest.mark.parametrize(
+    "case",
+    TUNING_CASES,
+    ids=[_labeled_case_id(c, i) for i, c in enumerate(TUNING_CASES)],
+)
+def test_classifier_eval_tuning(case):
+    email = {
+        "subject": case["subject"],
+        "sender": case["sender"],
+        "snippet": case["body"][:200],
+        "body": case["body"],
+    }
+    applications = _eval_applications(case)
+    result = analyze_email(email, applications)
+    _assert_eval_case(case, applications, result)
+
+
+def test_grading_suggestion_satisfies_review_but_never_create_application():
+    # Regression test for the asymmetric equivalence above - pure logic,
+    # no API call needed.
+    suggestion_result = EmailResult(
+        application_id=None,
+        status=None,
+        confident=False,
+        reason="possible reapplication, needs a human decision",
+        suggested_company="Acme",
+        suggested_role="Engineer",
+    )
+    review_case = {"expected_action": "review", "expected_company": None, "expected_status": None}
+    create_case = {"expected_action": "create_application", "expected_company": "Acme", "expected_status": "applied"}
+
+    # A suggestion still requires approval - that satisfies "review".
+    _assert_eval_case(review_case, [], suggestion_result)
+
+    # The identical suggestion must never satisfy "create_application" -
+    # that requires an actual auto-create decision.
+    with pytest.raises(AssertionError):
+        _assert_eval_case(create_case, [], suggestion_result)
