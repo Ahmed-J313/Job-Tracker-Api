@@ -283,6 +283,47 @@ def pattern_match_application(text, applications):
     return (application, True) if outcome == "matched" else (None, False)
 
 
+# Deterministic interview-reschedule guard, independent of the LLM. Fires
+# only when an interview is clearly being moved or offered a new time - a
+# bare cancellation with nothing else offered matches none of these and
+# falls through to the existing review path instead.
+INTERVIEW_RESCHEDULE_PHRASES = (
+    "move your interview",
+    "moving your interview",
+    "need to move your",
+    "new interview time",
+    "new time for your interview",
+    "alternate time for your interview",
+    "different time for your interview",
+    "interview has been moved",
+    "updated interview time",
+    "pick a new time",
+    "choose a new time",
+    "select a new time",
+    "work instead",
+    "originally planned",
+)
+
+# A bare "reschedule" is too loose on its own - "we'll follow up if the
+# team decides to reschedule" is a conditional hedge tacked onto a
+# cancellation, not a reschedule notice. A genuine one names the word
+# right next to the interview it's about, so require that proximity
+# instead of trusting the word alone.
+RESCHEDULE_NEAR_INTERVIEW_RE = re.compile(
+    r"reschedul\w*.{0,60}interview|interview.{0,60}reschedul\w*",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def is_interview_reschedule_signal(text):
+    text_lower = text.lower()
+    if "interview" not in text_lower:
+        return False
+    if any(p in text_lower for p in INTERVIEW_RESCHEDULE_PHRASES):
+        return True
+    return bool(RESCHEDULE_NEAR_INTERVIEW_RE.search(text))
+
+
 def _sender_domain(sender):
     # Handles both "Name <addr@domain.com>" and a bare "addr@domain.com".
     match = re.search(r"@([\w.-]+)", sender or "")
@@ -450,6 +491,13 @@ def analyze_email(email, applications):
 
     status, status_confident = pattern_classify_status(text)
     application, match_confident = pattern_match_application(match_text, applications)
+
+    if (
+        match_confident
+        and application.status in ("applied", "interviewing")
+        and is_interview_reschedule_signal(match_text)
+    ):
+        return EmailResult(application.id, "interviewing", True, "Interview is being rescheduled or offered a new time.")
 
     if status_confident and match_confident:
         return EmailResult(application.id, status, True, "Matched by company name and status keywords.")

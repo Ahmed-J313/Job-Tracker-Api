@@ -1342,6 +1342,235 @@ def test_analyze_email_interview_signal_for_unknown_employer_stays_suggestion():
     assert result.suggested_company == "Acme"
 
 
+# ---------- deterministic interview-reschedule guard ----------
+
+
+def test_analyze_email_interview_reschedule_with_new_times_moves_to_interviewing():
+    email = {
+        "subject": "Rescheduling your Skyline Hotels interview",
+        "sender": "recruiting@myworkday.com",
+        "snippet": "We need to move your interview.",
+        "body": (
+            "We need to move your Front Desk Agent interview originally planned for Monday. "
+            "Would Wednesday at 1:00 PM or Thursday at 3:30 PM work instead?"
+        ),
+    }
+    apps = [FakeApplication(1, "Skyline Hotels", role_title="Front Desk Agent", status="applied")]
+    with patch("app.email_classifier.llm_classify_and_match") as mock_llm:
+        result = analyze_email(email, apps)
+    mock_llm.assert_not_called()
+    assert result.confident is True
+    assert result.application_id == 1
+    assert result.status == "interviewing"
+
+
+def test_analyze_email_interview_reschedule_while_already_interviewing_stays_interviewing():
+    email = {
+        "subject": "Interview rescheduled",
+        "sender": "recruiting@myworkday.com",
+        "snippet": "Your interview has been rescheduled.",
+        "body": "We need to reschedule your upcoming Skyline Hotels Front Desk Agent interview. Our team will follow up shortly.",
+    }
+    apps = [FakeApplication(1, "Skyline Hotels", role_title="Front Desk Agent", status="interviewing")]
+    with patch("app.email_classifier.llm_classify_and_match") as mock_llm:
+        result = analyze_email(email, apps)
+    mock_llm.assert_not_called()
+    assert result.confident is True
+    assert result.application_id == 1
+    assert result.status == "interviewing"
+
+
+def test_analyze_email_interview_cancellation_without_reschedule_stays_review():
+    # Cancelled with nothing else offered doesn't match the reschedule
+    # phrases at all, so this falls through to the existing (unchanged)
+    # is_unmappable_update path rather than being auto-moved forward.
+    email = {
+        "subject": "Your Skyline Hotels interview has been cancelled",
+        "sender": "recruiting@myworkday.com",
+        "snippet": "Your interview has been cancelled.",
+        "body": (
+            "Your Front Desk Agent interview has been cancelled. We are no longer moving "
+            "forward with interviews for this opening at this time."
+        ),
+    }
+    apps = [FakeApplication(1, "Skyline Hotels", role_title="Front Desk Agent", status="interviewing")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=True,
+        unmappable_update_confidence="high",
+        reason="interview cancelled with no reschedule offered",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+
+
+def test_analyze_email_interview_cancellation_with_conditional_reschedule_hedge_stays_review():
+    # A vague "we'll follow up if the team decides to reschedule" tacked
+    # onto a cancellation is a hedge, not a reschedule notice - the word
+    # "reschedule" sits far from "interview" here, unlike a real notice
+    # that names the interview right next to the reschedule word.
+    email = {
+        "subject": "Interview cancellation",
+        "sender": "recruiting@applytojob.com",
+        "snippet": "We need to cancel your interview.",
+        "body": (
+            "We need to cancel your interview for Mechanical Engineer at Quantum Robotics "
+            "scheduled for tomorrow. We will follow up if the team decides to reschedule. "
+            "We apologize for the inconvenience."
+        ),
+    }
+    apps = [FakeApplication(1, "Quantum Robotics", role_title="Mechanical Engineer", status="interviewing")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=True,
+        unmappable_update_confidence="high",
+        reason="interview canceled with no decision or confirmed new time",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.status != "interviewing"
+
+
+def test_analyze_email_hiring_event_marketing_does_not_trigger_reschedule_guard():
+    # Mentions "interview" and reschedule-ish wording, but the employer
+    # name doesn't match anything on file, so the deterministic guard
+    # never engages - this is gated by the match, not just phrase absence.
+    email = {
+        "subject": "Upcoming Hiring Event - Interviews on the Spot!",
+        "sender": "events@talentexpo.example.com",
+        "snippet": "Join our open hiring event this Saturday.",
+        "body": (
+            "Join our open hiring event this Saturday. Walk-in interviews available for "
+            "multiple roles across our retail locations. Register now to reschedule your "
+            "spot if needed."
+        ),
+    }
+    apps = [FakeApplication(1, "Skyline Hotels", role_title="Front Desk Agent", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=False,
+        application_id=None,
+        application_match_confidence="low",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=True,
+        noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="generic broadly-advertised hiring event, not tied to this application",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is True
+    assert result.application_id is None
+    assert result.status is None
+
+
+def test_analyze_email_interview_reschedule_for_unknown_application_stays_suggestion():
+    email = {
+        "subject": "Rescheduling your interview",
+        "sender": "recruiting@newcohr.example.com",
+        "snippet": "We need to move your interview.",
+        "body": "We need to move your Data Analyst interview at NovaCloud. Would Thursday at 2:00 PM work instead?",
+    }
+    apps = [FakeApplication(1, "Acme Corp", status="applied")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=True,
+        suggested_company="NovaCloud",
+        suggested_role="Data Analyst",
+        mentions_multiple_roles=False,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="interview reschedule for an employer not on file",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.application_id is None
+    assert result.auto_create is False
+    assert result.suggested_company == "NovaCloud"
+
+
+def test_analyze_email_interview_reschedule_for_terminal_application_does_not_reopen():
+    # Role is named, so pattern_match_application resolves the terminal
+    # record confidently - the guard's own status check (not the matcher)
+    # is what stops this from being moved backward into "interviewing".
+    email = {
+        "subject": "Rescheduling your Skyline Hotels interview",
+        "sender": "recruiting@myworkday.com",
+        "snippet": "We need to move your interview.",
+        "body": (
+            "We need to move your Front Desk Agent interview originally planned for Monday. "
+            "Would Wednesday at 1:00 PM work instead?"
+        ),
+    }
+    apps = [FakeApplication(1, "Skyline Hotels", role_title="Front Desk Agent", status="rejected")]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=True,
+        unmappable_update_confidence="high",
+        reason="interview reschedule mail for an application already closed out",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.status != "interviewing"
+    assert result.application_id is None
+
+
 def test_analyze_email_no_llm_configured_goes_to_review():
     email = {"subject": "re: update", "sender": "x@y.com", "snippet": "hmm", "body": "hmm"}
     apps = [FakeApplication(1, "Acme Corp", status="applied")]
