@@ -1,7 +1,7 @@
 import os
 import re
-from dataclasses import dataclass
-from typing import Literal, Optional
+from dataclasses import dataclass, field
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -56,6 +56,12 @@ class EmailResult:
     suggested_company: Optional[str] = None
     suggested_role: Optional[str] = None
     auto_create: bool = False
+    # Review-item context, populated on paths that fall through to a human
+    # review rather than an auto-resolved outcome - never consulted by the
+    # classification decisions above, purely for the review UI/API.
+    candidate_application_ids: List[int] = field(default_factory=list)
+    suggested_status: Optional[str] = None
+    reason_code: Optional[str] = None
 
 
 def _normalize(text):
@@ -548,6 +554,8 @@ def analyze_email(email, applications):
                     None,
                     False,
                     "Suggested employer looks like an ATS/platform vendor, not the real employer - needs a human to identify who this is actually from.",
+                    candidate_application_ids=[],
+                    reason_code="unknown_employer",
                 )
 
             # Dedupe before create - same company alone isn't enough to call
@@ -559,7 +567,17 @@ def analyze_email(email, applications):
             same_company = [a for a in applications if _normalize_company(a.company) == _normalize_company(analysis.suggested_company)]
             if same_company:
                 matched_app, outcome = _match_role(match_text, same_company)
-                if outcome == "ambiguous" or (outcome == "matched" and _is_contradictory_noise(analysis, status)):
+                if outcome == "ambiguous":
+                    return EmailResult(
+                        None,
+                        None,
+                        False,
+                        analysis.reason,
+                        candidate_application_ids=[a.id for a in same_company],
+                        suggested_status=status,
+                        reason_code="ambiguous_company_match",
+                    )
+                if outcome == "matched" and _is_contradictory_noise(analysis, status):
                     return EmailResult(None, None, False, analysis.reason)
                 if outcome == "matched":
                     if _is_reapplication_after_terminal(matched_app, status):
@@ -570,9 +588,20 @@ def analyze_email(email, applications):
                             analysis.reason,
                             suggested_company=analysis.suggested_company,
                             suggested_role=analysis.suggested_role or "Unknown",
+                            candidate_application_ids=[matched_app.id],
+                            suggested_status="applied",
+                            reason_code="terminal_reapplication",
                         )
                     if _is_unmappable_update(analysis, status):
-                        return EmailResult(None, None, False, analysis.reason)
+                        return EmailResult(
+                            None,
+                            None,
+                            False,
+                            analysis.reason,
+                            candidate_application_ids=[matched_app.id],
+                            suggested_status=None,
+                            reason_code="unmappable_update",
+                        )
                     # The existing record's role was never known - now that
                     # a later email confidently names one, fill it in rather
                     # than leaving it stuck as "Unknown" forever. _match_role
@@ -613,6 +642,17 @@ def analyze_email(email, applications):
                     suggested_role=analysis.suggested_role or "Unknown",
                     auto_create=True,
                 )
+            if status == "applied" and analysis.mentions_multiple_roles:
+                return EmailResult(
+                    None,
+                    None,
+                    False,
+                    analysis.reason,
+                    suggested_company=analysis.suggested_company,
+                    suggested_role=analysis.suggested_role or "Unknown",
+                    suggested_status="applied",
+                    reason_code="multiple_roles",
+                )
             return EmailResult(
                 None,
                 None,
@@ -620,6 +660,8 @@ def analyze_email(email, applications):
                 analysis.reason,
                 suggested_company=analysis.suggested_company,
                 suggested_role=analysis.suggested_role or "Unknown",
+                suggested_status=status,
+                reason_code="unknown_application",
             )
         if status is None and analysis.is_noise and analysis.noise_confidence == "high":
             # Explicit noise signal, not inferred from match confidence - low
@@ -627,7 +669,7 @@ def analyze_email(email, applications):
             # uncertainty about a real email, and silently skipping that could
             # drop a rejection or interview update nobody ever sees.
             return EmailResult(None, None, True, analysis.reason)
-        return EmailResult(None, None, False, analysis.reason)
+        return EmailResult(None, None, False, analysis.reason, candidate_application_ids=[], reason_code="unknown_employer")
 
     if _is_contradictory_noise(analysis, status):
         return EmailResult(None, None, False, analysis.reason)
@@ -641,10 +683,21 @@ def analyze_email(email, applications):
             "application-received confirmation - treating it as a possible reapplication rather than reopening it.",
             suggested_company=application.company,
             suggested_role=application.role_title,
+            candidate_application_ids=[application.id],
+            suggested_status="applied",
+            reason_code="terminal_reapplication",
         )
 
     if _is_unmappable_update(analysis, status):
-        return EmailResult(None, None, False, analysis.reason)
+        return EmailResult(
+            None,
+            None,
+            False,
+            analysis.reason,
+            candidate_application_ids=[application.id],
+            suggested_status=None,
+            reason_code="unmappable_update",
+        )
 
     role_fill = _role_fill(application, analysis)
     if status is None:
