@@ -473,8 +473,64 @@ input:focus, textarea:focus {
   color: var(--tint-applied-text);
   font-size: 13px;
   font-weight: 600;
+  flex-wrap: wrap;
 }
-.review-bulk-bar .btn-primary { padding: 7px 14px; font-size: 13px; }
+.review-bulk-bar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.review-bulk-bar .btn-primary,
+.review-bulk-bar .btn-secondary { padding: 7px 14px; font-size: 13px; }
+
+.review-group-header {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  padding: 14px 4px 4px;
+}
+.review-group-header:first-child { padding-top: 4px; }
+
+.review-item-reason-detail {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: -6px 0 10px;
+}
+
+.review-edit-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 10px;
+}
+.review-edit-input,
+.review-edit-select {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+  font-family: inherit;
+  background-color: var(--white);
+  color: var(--text);
+}
+
+.review-candidate-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 10px;
+}
+.review-candidate-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  min-width: 0;
+}
+.review-candidate-option input[type="radio"] { margin-top: 3px; cursor: pointer; flex-shrink: 0; }
+.review-candidate-option span { min-width: 0; overflow-wrap: anywhere; }
 
 /* ---------- Applications tab ---------- */
 
@@ -740,4 +796,15 @@ input:focus, textarea:focus {
   .stat-cards { grid-template-columns: repeat(2, 1fr); }
   .applications-toolbar { flex-direction: column; align-items: stretch; }
   .search-input { order: 3; flex: 1 1 auto; }
+
+  .review-bulk-bar { flex-direction: column; align-items: stretch; }
+  .review-bulk-bar-actions { justify-content: stretch; }
+  .review-bulk-bar-actions .btn-primary,
+  .review-bulk-bar-actions .btn-secondary { flex: 1 1 auto; }
+  .review-edit-row { flex-direction: column; }
+  .review-edit-input,
+  .review-edit-select { flex: 1 1 auto; width: 100%; }
+  .review-item-actions { flex-wrap: wrap; }
+  .review-item-actions .btn-secondary,
+  .review-item-actions .btn-primary { flex: 1 1 auto; }
 }

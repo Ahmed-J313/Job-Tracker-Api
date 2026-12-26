@@ -67,7 +67,18 @@
   const reviewBulkBar = document.getElementById("review-bulk-bar");
   const reviewBulkCount = document.getElementById("review-bulk-count");
   const reviewBulkAddBtn = document.getElementById("review-bulk-add-btn");
+  const reviewBulkDismissBtn = document.getElementById("review-bulk-dismiss-btn");
   const selectedSuggestionIds = new Set();
+  let allApplicationsCache = [];
+
+  const REASON_CODE_LABELS = {
+    ambiguous_company_match: "Multiple applications at this company could match - pick the right one.",
+    unmappable_update: "Doesn't fit a status update (a delay, cancellation, or withdrawal) - attach it to the right application.",
+    unknown_employer: "Prospect couldn't confidently identify the employer.",
+    unknown_application: "Looks like an update for an employer that's not on your list yet.",
+    terminal_reapplication: "That application was already closed out - this looks like a fresh one instead.",
+    multiple_roles: "Names more than one role at this employer - pick which one this is for.",
+  };
 
   const tabButtons = document.querySelectorAll(".tab-btn");
   const tabPanels = document.querySelectorAll(".tab-panel");
@@ -488,6 +499,281 @@
     reviewBulkCount.textContent = `${selectedSuggestionIds.size} selected`;
   }
 
+  function groupReviewItems(items) {
+    const groups = new Map();
+    items.forEach((item) => {
+      const key = item.suggested_company || (item.candidates[0] && item.candidates[0].company) || "Other";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    });
+    const keys = Array.from(groups.keys()).sort((a, b) => {
+      if (a === "Other") return 1;
+      if (b === "Other") return -1;
+      return a.localeCompare(b);
+    });
+    return keys.map((key) => ({ company: key, items: groups.get(key) }));
+  }
+
+  function buildReviewItemBase(item) {
+    const li = document.createElement("li");
+    li.className = "review-item";
+    if (item.kind === "new_application") li.classList.add("review-item-suggestion");
+
+    const subject = document.createElement("div");
+    subject.className = "review-item-subject";
+    subject.textContent = item.subject || "(no subject)";
+    li.appendChild(subject);
+
+    const meta = document.createElement("div");
+    meta.className = "review-item-meta";
+    meta.textContent = item.sender || "";
+    li.appendChild(meta);
+
+    if (item.snippet) {
+      const snippet = document.createElement("p");
+      snippet.className = "review-item-snippet";
+      snippet.textContent = item.snippet;
+      li.appendChild(snippet);
+    }
+
+    const plainReason = REASON_CODE_LABELS[item.reason_code];
+    const reason = document.createElement("p");
+    reason.className = "review-item-reason";
+    reason.textContent = plainReason || item.reason;
+    li.appendChild(reason);
+
+    if (plainReason) {
+      const detail = document.createElement("p");
+      detail.className = "review-item-reason-detail";
+      detail.textContent = item.reason;
+      li.appendChild(detail);
+    }
+
+    return li;
+  }
+
+  function buildDismissBtn(item) {
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn-secondary";
+    dismissBtn.textContent = "Dismiss";
+    dismissBtn.addEventListener("click", () => resolveReviewItem(item.id, "dismiss"));
+    return dismissBtn;
+  }
+
+  function appendNewApplicationControls(li, item, actions, dismissBtn) {
+    const suggestionRow = document.createElement("div");
+    suggestionRow.className = "review-item-suggestion-row";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "review-item-checkbox";
+    checkbox.checked = selectedSuggestionIds.has(item.id);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedSuggestionIds.add(item.id);
+      else selectedSuggestionIds.delete(item.id);
+      updateBulkBar();
+    });
+    suggestionRow.appendChild(checkbox);
+
+    const suggestion = document.createElement("p");
+    suggestion.className = "review-item-suggestion-label";
+    suggestion.textContent = "Looks like a new application";
+    suggestionRow.appendChild(suggestion);
+    li.appendChild(suggestionRow);
+
+    const editRow = document.createElement("div");
+    editRow.className = "review-edit-row";
+
+    const companyInput = document.createElement("input");
+    companyInput.type = "text";
+    companyInput.className = "review-edit-input";
+    companyInput.value = item.suggested_company || "";
+    companyInput.placeholder = "Company";
+
+    const roleInput = document.createElement("input");
+    roleInput.type = "text";
+    roleInput.className = "review-edit-input";
+    roleInput.value = item.suggested_role || "";
+    roleInput.placeholder = "Role";
+
+    const statusSelect = document.createElement("select");
+    statusSelect.className = "review-edit-select";
+    STATUSES.forEach((status) => {
+      const option = document.createElement("option");
+      option.value = status;
+      option.textContent = STATUS_LABELS[status];
+      statusSelect.appendChild(option);
+    });
+    statusSelect.value = item.suggested_status || "applied";
+
+    editRow.appendChild(companyInput);
+    editRow.appendChild(roleInput);
+    editRow.appendChild(statusSelect);
+    li.appendChild(editRow);
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "btn-primary";
+    addBtn.textContent = "Add as application";
+    addBtn.addEventListener("click", async () => {
+      if (!companyInput.value.trim()) {
+        showToast("Company is required.", true);
+        return;
+      }
+      setLoading(addBtn, true, "Adding...");
+      try {
+        await api(`/gmail/review-items/${item.id}/create-application`, {
+          method: "POST",
+          body: JSON.stringify({
+            company: companyInput.value.trim(),
+            role: roleInput.value.trim(),
+            status: statusSelect.value,
+          }),
+        });
+        loadReviewItems();
+        loadApplications();
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        setLoading(addBtn, false);
+      }
+    });
+
+    actions.appendChild(dismissBtn);
+    actions.appendChild(addBtn);
+  }
+
+  function candidateLabel(candidate) {
+    const statusLabel = STATUS_LABELS[candidate.status] || candidate.status;
+    return `${candidate.company} - ${candidate.role_title} - ${statusLabel} - ${candidate.date_applied || "no date"}`;
+  }
+
+  function appendCandidatePickerControls(li, item, actions, dismissBtn) {
+    const picker = document.createElement("div");
+    picker.className = "review-candidate-picker";
+
+    let selectedId = item.candidates.length === 1 ? item.candidates[0].id : null;
+
+    item.candidates.forEach((candidate) => {
+      const label = document.createElement("label");
+      label.className = "review-candidate-option";
+
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = `review-candidate-${item.id}`;
+      radio.value = String(candidate.id);
+      if (candidate.id === selectedId) radio.checked = true;
+      radio.addEventListener("change", () => {
+        selectedId = candidate.id;
+        assignBtn.disabled = false;
+      });
+
+      const text = document.createElement("span");
+      text.textContent = candidateLabel(candidate);
+
+      label.appendChild(radio);
+      label.appendChild(text);
+      picker.appendChild(label);
+    });
+
+    li.appendChild(picker);
+
+    const assignBtn = document.createElement("button");
+    assignBtn.type = "button";
+    assignBtn.className = "btn-primary";
+    assignBtn.textContent = item.suggested_status ? "Assign and update status" : "Attach to application";
+    assignBtn.disabled = selectedId === null;
+    assignBtn.addEventListener("click", async () => {
+      if (selectedId === null) return;
+      setLoading(assignBtn, true, "Saving...");
+      try {
+        await api(`/gmail/review-items/${item.id}/assign`, {
+          method: "POST",
+          body: JSON.stringify({ application_id: selectedId, apply_status: true }),
+        });
+        loadReviewItems();
+        loadApplications();
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        setLoading(assignBtn, false);
+      }
+    });
+
+    actions.appendChild(dismissBtn);
+    actions.appendChild(assignBtn);
+  }
+
+  function appendAnyApplicationControls(li, item, actions, dismissBtn) {
+    const picker = document.createElement("div");
+    picker.className = "review-candidate-picker";
+
+    const select = document.createElement("select");
+    select.className = "review-edit-select";
+    const placeholderOption = document.createElement("option");
+    placeholderOption.value = "";
+    placeholderOption.textContent = allApplicationsCache.length ? "Choose an application..." : "No applications yet";
+    select.appendChild(placeholderOption);
+    allApplicationsCache.forEach((candidate) => {
+      const option = document.createElement("option");
+      option.value = String(candidate.id);
+      option.textContent = candidateLabel(candidate);
+      select.appendChild(option);
+    });
+    picker.appendChild(select);
+    li.appendChild(picker);
+
+    const assignBtn = document.createElement("button");
+    assignBtn.type = "button";
+    assignBtn.className = "btn-primary";
+    assignBtn.textContent = "Attach to application";
+    assignBtn.disabled = true;
+    select.addEventListener("change", () => {
+      assignBtn.disabled = !select.value;
+    });
+    assignBtn.addEventListener("click", async () => {
+      if (!select.value) return;
+      setLoading(assignBtn, true, "Saving...");
+      try {
+        await api(`/gmail/review-items/${item.id}/assign`, {
+          method: "POST",
+          body: JSON.stringify({ application_id: Number(select.value), apply_status: true }),
+        });
+        loadReviewItems();
+        loadApplications();
+        loadDashboard();
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        setLoading(assignBtn, false);
+      }
+    });
+
+    actions.appendChild(dismissBtn);
+    actions.appendChild(assignBtn);
+  }
+
+  function buildReviewItemEl(item) {
+    const li = buildReviewItemBase(item);
+    const actions = document.createElement("div");
+    actions.className = "review-item-actions";
+    const dismissBtn = buildDismissBtn(item);
+
+    if (item.kind === "new_application") {
+      appendNewApplicationControls(li, item, actions, dismissBtn);
+    } else if (item.candidates && item.candidates.length > 0) {
+      appendCandidatePickerControls(li, item, actions, dismissBtn);
+    } else {
+      appendAnyApplicationControls(li, item, actions, dismissBtn);
+    }
+
+    li.appendChild(actions);
+    return li;
+  }
+
   function renderReviewItems(items) {
     reviewItemsList.innerHTML = "";
     reviewEmptyState.hidden = items.length > 0;
@@ -508,91 +794,20 @@
       return;
     }
 
-    items.forEach((item) => {
-      const li = document.createElement("li");
-      li.className = "review-item";
-      if (item.kind === "new_application") li.classList.add("review-item-suggestion");
+    groupReviewItems(items).forEach((group) => {
+      const header = document.createElement("li");
+      header.className = "review-group-header";
+      header.textContent = group.company;
+      reviewItemsList.appendChild(header);
 
-      const subject = document.createElement("div");
-      subject.className = "review-item-subject";
-      subject.textContent = item.subject || "(no subject)";
-      li.appendChild(subject);
-
-      const meta = document.createElement("div");
-      meta.className = "review-item-meta";
-      meta.textContent = item.sender || "";
-      li.appendChild(meta);
-
-      if (item.snippet) {
-        const snippet = document.createElement("p");
-        snippet.className = "review-item-snippet";
-        snippet.textContent = item.snippet;
-        li.appendChild(snippet);
-      }
-
-      const reason = document.createElement("p");
-      reason.className = "review-item-reason";
-      reason.textContent = item.reason;
-      li.appendChild(reason);
-
-      const actions = document.createElement("div");
-      actions.className = "review-item-actions";
-
-      const dismissBtn = document.createElement("button");
-      dismissBtn.type = "button";
-      dismissBtn.className = "btn-secondary";
-      dismissBtn.textContent = "Dismiss";
-      dismissBtn.addEventListener("click", () => resolveReviewItem(item.id, "dismiss"));
-
-      if (item.kind === "new_application") {
-        const suggestionRow = document.createElement("div");
-        suggestionRow.className = "review-item-suggestion-row";
-
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.className = "review-item-checkbox";
-        checkbox.checked = selectedSuggestionIds.has(item.id);
-        checkbox.addEventListener("change", () => {
-          if (checkbox.checked) selectedSuggestionIds.add(item.id);
-          else selectedSuggestionIds.delete(item.id);
-          updateBulkBar();
-        });
-        suggestionRow.appendChild(checkbox);
-
-        const suggestion = document.createElement("p");
-        suggestion.className = "review-item-suggestion-label";
-        suggestion.textContent = `Looks like a new application: ${item.suggested_company} - ${item.suggested_role}`;
-        suggestionRow.appendChild(suggestion);
-
-        li.appendChild(suggestionRow);
-
-        const addBtn = document.createElement("button");
-        addBtn.type = "button";
-        addBtn.className = "btn-primary";
-        addBtn.textContent = "Add as application";
-        addBtn.addEventListener("click", () => resolveReviewItem(item.id, "create-application"));
-
-        actions.appendChild(dismissBtn);
-        actions.appendChild(addBtn);
-      } else {
-        const resolveBtn = document.createElement("button");
-        resolveBtn.type = "button";
-        resolveBtn.className = "btn-primary";
-        resolveBtn.textContent = "Mark resolved";
-        resolveBtn.addEventListener("click", () => resolveReviewItem(item.id, "resolve"));
-
-        actions.appendChild(dismissBtn);
-        actions.appendChild(resolveBtn);
-      }
-      li.appendChild(actions);
-
-      reviewItemsList.appendChild(li);
+      group.items.forEach((item) => reviewItemsList.appendChild(buildReviewItemEl(item)));
     });
   }
 
   async function loadReviewItems() {
     try {
-      const items = await api("/gmail/review-items");
+      const [items, apps] = await Promise.all([api("/gmail/review-items"), api("/applications")]);
+      allApplicationsCache = apps;
       renderReviewItems(items);
     } catch (err) {
       // non-critical, leave the list as-is
@@ -603,14 +818,29 @@
     try {
       await api(`/gmail/review-items/${id}/${action}`, { method: "POST" });
       loadReviewItems();
-      if (action === "create-application") {
-        loadApplications();
-        loadDashboard();
-      }
     } catch (err) {
       showToast(err.message, true);
     }
   }
+
+  reviewBulkDismissBtn.addEventListener("click", async () => {
+    const itemIds = Array.from(selectedSuggestionIds);
+    if (itemIds.length === 0) return;
+    setLoading(reviewBulkDismissBtn, true, "Dismissing...");
+    try {
+      const data = await api("/gmail/review-items/bulk-dismiss", {
+        method: "POST",
+        body: JSON.stringify({ item_ids: itemIds }),
+      });
+      selectedSuggestionIds.clear();
+      showToast(`Dismissed ${data.dismissed}.`);
+      loadReviewItems();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      setLoading(reviewBulkDismissBtn, false);
+    }
+  });
 
   reviewBulkAddBtn.addEventListener("click", async () => {
     const itemIds = Array.from(selectedSuggestionIds);
