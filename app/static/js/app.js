@@ -873,7 +873,8 @@
     try {
       const data = await api("/gmail/sync", { method: "POST" });
       syncGmailHint.textContent =
-        `Scanned ${data.scanned} - ${data.updated.length} updated, ${data.needs_review} need review, ${data.skipped} skipped.`;
+        `Scanned ${data.scanned} - ${data.updated.length} updated, ${data.needs_review} need review, ${data.skipped} skipped.` +
+        (data.has_more ? " More mail remains; sync again to continue." : "");
       loadReviewItems();
       loadDashboard();
       loadApplications();
