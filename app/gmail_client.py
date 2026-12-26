@@ -152,15 +152,24 @@ def refresh_access_token(refresh_token, client_id, client_secret):
     return resp.json()["access_token"]
 
 
-def list_recent_message_ids(access_token, query=DEFAULT_SYNC_QUERY, max_results=50):
+def list_message_ids_page(access_token, query=DEFAULT_SYNC_QUERY, max_results=50, page_token=None):
+    params = {"q": query, "maxResults": max_results}
+    if page_token:
+        params["pageToken"] = page_token
     resp = requests.get(
         f"{GMAIL_API_BASE}/messages",
         headers={"Authorization": f"Bearer {access_token}"},
-        params={"q": query, "maxResults": max_results},
+        params=params,
         timeout=10,
     )
     resp.raise_for_status()
-    return [m["id"] for m in resp.json().get("messages", [])]
+    data = resp.json()
+    return [m["id"] for m in data.get("messages", [])], data.get("nextPageToken")
+
+
+def list_recent_message_ids(access_token, query=DEFAULT_SYNC_QUERY, max_results=50):
+    message_ids, _next_page_token = list_message_ids_page(access_token, query=query, max_results=max_results)
+    return message_ids
 
 
 def get_message_summary(access_token, message_id):

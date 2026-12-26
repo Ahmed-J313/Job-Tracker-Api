@@ -7,6 +7,7 @@ from app.gmail_client import (
     extract_body_text,
     get_message_summary,
     is_ats_sender,
+    list_message_ids_page,
     list_recent_message_ids,
 )
 
@@ -77,6 +78,43 @@ def test_list_recent_message_ids_can_override_query():
 
     assert ids == ["m1"]
     assert mock_get.call_args.kwargs["params"]["q"] == "custom query"
+
+
+# ---------- list_message_ids_page ----------
+
+
+def test_list_message_ids_page_omits_page_token_when_absent():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {"messages": [{"id": "m1"}]}
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp) as mock_get:
+        ids, next_token = list_message_ids_page("fake-token")
+
+    assert ids == ["m1"]
+    assert next_token is None
+    assert "pageToken" not in mock_get.call_args.kwargs["params"]
+
+
+def test_list_message_ids_page_passes_page_token_when_present():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {"messages": [{"id": "m2"}], "nextPageToken": "token-2"}
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp) as mock_get:
+        ids, next_token = list_message_ids_page("fake-token", page_token="token-1")
+
+    assert ids == ["m2"]
+    assert next_token == "token-2"
+    assert mock_get.call_args.kwargs["params"]["pageToken"] == "token-1"
+
+
+def test_list_message_ids_page_respects_max_results():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {"messages": []}
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp) as mock_get:
+        list_message_ids_page("fake-token", max_results=50)
+
+    assert mock_get.call_args.kwargs["params"]["maxResults"] == 50
 
 
 # ---------- extract_body_text ----------
