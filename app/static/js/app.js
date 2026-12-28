@@ -60,6 +60,7 @@
   const toastEl = document.getElementById("toast");
 
   const syncGmailBtn = document.getElementById("sync-gmail-btn");
+  const syncGmailStopBtn = document.getElementById("sync-gmail-stop-btn");
   const syncGmailHint = document.getElementById("sync-gmail-hint");
   const reviewItemsList = document.getElementById("review-items-list");
   const reviewEmptyState = document.getElementById("review-empty-state");
@@ -499,7 +500,7 @@
     reviewBulkCount.textContent = `${selectedSuggestionIds.size} selected`;
   }
 
-  function groupReviewItems(items) {
+  function groupByCompanyHeader(items) {
     const groups = new Map();
     items.forEach((item) => {
       const key = item.suggested_company || (item.candidates[0] && item.candidates[0].company) || "Other";
@@ -514,6 +515,13 @@
     return keys.map((key) => ({ company: key, items: groups.get(key) }));
   }
 
+  function formatEmailDate(isoDate) {
+    if (!isoDate) return null;
+    const parsed = new Date(isoDate);
+    if (Number.isNaN(parsed.getTime())) return null;
+    return parsed.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  }
+
   function buildReviewItemBase(item) {
     const li = document.createElement("li");
     li.className = "review-item";
@@ -522,11 +530,19 @@
     const subject = document.createElement("div");
     subject.className = "review-item-subject";
     subject.textContent = item.subject || "(no subject)";
+    if (item.grouped_count > 1) {
+      const countBadge = document.createElement("span");
+      countBadge.className = "review-item-count-badge";
+      countBadge.textContent = `×${item.grouped_count}`;
+      countBadge.title = `${item.grouped_count} similar emails grouped together`;
+      subject.appendChild(countBadge);
+    }
     li.appendChild(subject);
 
     const meta = document.createElement("div");
     meta.className = "review-item-meta";
-    meta.textContent = item.sender || "";
+    const emailDate = formatEmailDate(item.latest_email_at || item.email_at);
+    meta.textContent = [item.sender, emailDate].filter(Boolean).join(" · ");
     li.appendChild(meta);
 
     if (item.snippet) {
@@ -542,10 +558,22 @@
     reason.textContent = plainReason || item.reason;
     li.appendChild(reason);
 
-    if (plainReason) {
+    if (plainReason && item.reason && item.reason !== plainReason) {
       const detail = document.createElement("p");
       detail.className = "review-item-reason-detail";
       detail.textContent = item.reason;
+      detail.hidden = true;
+
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "btn-link review-item-details-toggle";
+      toggle.textContent = "Details";
+      toggle.addEventListener("click", () => {
+        detail.hidden = !detail.hidden;
+        toggle.textContent = detail.hidden ? "Details" : "Hide details";
+      });
+
+      li.appendChild(toggle);
       li.appendChild(detail);
     }
 
@@ -557,7 +585,20 @@
     dismissBtn.type = "button";
     dismissBtn.className = "btn-secondary";
     dismissBtn.textContent = "Dismiss";
-    dismissBtn.addEventListener("click", () => resolveReviewItem(item.id, "dismiss"));
+    dismissBtn.addEventListener("click", async () => {
+      setLoading(dismissBtn, true, "Dismissing...");
+      try {
+        await api("/gmail/review-items/bulk-dismiss", {
+          method: "POST",
+          body: JSON.stringify({ item_ids: item.grouped_item_ids }),
+        });
+        loadReviewItems();
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        setLoading(dismissBtn, false);
+      }
+    });
     return dismissBtn;
   }
 
@@ -607,15 +648,22 @@
     });
     statusSelect.value = item.suggested_status || "applied";
 
+    const dateInput = document.createElement("input");
+    dateInput.type = "date";
+    dateInput.className = "review-edit-input";
+    const emailDateIso = (item.email_at || item.latest_email_at || "").slice(0, 10);
+    dateInput.value = statusSelect.value === "applied" ? emailDateIso : "";
+
     editRow.appendChild(companyInput);
     editRow.appendChild(roleInput);
     editRow.appendChild(statusSelect);
+    editRow.appendChild(dateInput);
     li.appendChild(editRow);
 
     const addBtn = document.createElement("button");
     addBtn.type = "button";
     addBtn.className = "btn-primary";
-    addBtn.textContent = "Add as application";
+    addBtn.textContent = item.grouped_count > 1 ? `Add as application (${item.grouped_count})` : "Add as application";
     addBtn.addEventListener("click", async () => {
       if (!companyInput.value.trim()) {
         showToast("Company is required.", true);
@@ -629,8 +677,16 @@
             company: companyInput.value.trim(),
             role: roleInput.value.trim(),
             status: statusSelect.value,
+            date_applied: dateInput.value || null,
           }),
         });
+        if (item.grouped_item_ids.length > 1) {
+          const rest = item.grouped_item_ids.filter((id) => id !== item.id);
+          if (rest.length) await api("/gmail/review-items/bulk-create-applications", {
+            method: "POST",
+            body: JSON.stringify({ item_ids: rest }),
+          });
+        }
         loadReviewItems();
         loadApplications();
         loadDashboard();
@@ -650,48 +706,80 @@
     return `${candidate.company} - ${candidate.role_title} - ${statusLabel} - ${candidate.date_applied || "no date"}`;
   }
 
-  function appendCandidatePickerControls(li, item, actions, dismissBtn) {
-    const picker = document.createElement("div");
-    picker.className = "review-candidate-picker";
+  function matchesSearch(candidate, query) {
+    if (!query) return true;
+    const haystack = `${candidate.company} ${candidate.role_title}`.toLowerCase();
+    return haystack.includes(query.toLowerCase());
+  }
 
+  function appendCandidatePickerControls(li, item, actions, dismissBtn) {
     let selectedId = item.candidates.length === 1 ? item.candidates[0].id : null;
 
-    item.candidates.forEach((candidate) => {
-      const label = document.createElement("label");
-      label.className = "review-candidate-option";
+    const searchInput = document.createElement("input");
+    searchInput.type = "text";
+    searchInput.className = "review-edit-input review-candidate-search";
+    searchInput.placeholder = "Search your applications...";
+    if (item.candidates.length > 4) li.appendChild(searchInput);
 
-      const radio = document.createElement("input");
-      radio.type = "radio";
-      radio.name = `review-candidate-${item.id}`;
-      radio.value = String(candidate.id);
-      if (candidate.id === selectedId) radio.checked = true;
-      radio.addEventListener("change", () => {
-        selectedId = candidate.id;
-        assignBtn.disabled = false;
-      });
-
-      const text = document.createElement("span");
-      text.textContent = candidateLabel(candidate);
-
-      label.appendChild(radio);
-      label.appendChild(text);
-      picker.appendChild(label);
-    });
-
+    const picker = document.createElement("div");
+    picker.className = "review-candidate-picker";
     li.appendChild(picker);
+
+    function renderOptions(query) {
+      picker.innerHTML = "";
+      item.candidates
+        .filter((candidate) => matchesSearch(candidate, query))
+        .forEach((candidate) => {
+          const label = document.createElement("label");
+          label.className = "review-candidate-option";
+
+          const radio = document.createElement("input");
+          radio.type = "radio";
+          radio.name = `review-candidate-${item.id}`;
+          radio.value = String(candidate.id);
+          if (candidate.id === selectedId) radio.checked = true;
+          radio.addEventListener("change", () => {
+            selectedId = candidate.id;
+            assignBtn.disabled = false;
+          });
+
+          const textWrap = document.createElement("span");
+          const text = document.createElement("span");
+          text.textContent = candidateLabel(candidate);
+          textWrap.appendChild(text);
+          if (candidate.match_reason) {
+            const why = document.createElement("span");
+            why.className = "review-candidate-why";
+            why.textContent = `Why: ${candidate.match_reason}`;
+            textWrap.appendChild(why);
+          }
+
+          label.appendChild(radio);
+          label.appendChild(textWrap);
+          picker.appendChild(label);
+        });
+    }
+
+    renderOptions("");
+    searchInput.addEventListener("input", () => renderOptions(searchInput.value.trim()));
 
     const assignBtn = document.createElement("button");
     assignBtn.type = "button";
     assignBtn.className = "btn-primary";
-    assignBtn.textContent = item.suggested_status ? "Assign and update status" : "Attach to application";
+    const actionLabel = item.suggested_status ? "Assign and update status" : "Attach to application";
+    assignBtn.textContent = item.grouped_count > 1 ? `${actionLabel} (${item.grouped_count})` : actionLabel;
     assignBtn.disabled = selectedId === null;
     assignBtn.addEventListener("click", async () => {
       if (selectedId === null) return;
       setLoading(assignBtn, true, "Saving...");
       try {
-        await api(`/gmail/review-items/${item.id}/assign`, {
+        await api("/gmail/review-items/bulk-assign", {
           method: "POST",
-          body: JSON.stringify({ application_id: selectedId, apply_status: true }),
+          body: JSON.stringify({
+            item_ids: item.grouped_item_ids,
+            application_id: selectedId,
+            apply_status: true,
+          }),
         });
         loadReviewItems();
         loadApplications();
@@ -738,9 +826,13 @@
       if (!select.value) return;
       setLoading(assignBtn, true, "Saving...");
       try {
-        await api(`/gmail/review-items/${item.id}/assign`, {
+        await api("/gmail/review-items/bulk-assign", {
           method: "POST",
-          body: JSON.stringify({ application_id: Number(select.value), apply_status: true }),
+          body: JSON.stringify({
+            item_ids: item.grouped_item_ids,
+            application_id: Number(select.value),
+            apply_status: true,
+          }),
         });
         loadReviewItems();
         loadApplications();
@@ -778,6 +870,8 @@
     reviewItemsList.innerHTML = "";
     reviewEmptyState.hidden = items.length > 0;
     reviewBadge.hidden = items.length === 0;
+    // Server already collapses duplicates into one visible row per group -
+    // this count is "grouped visible items," not raw DB rows.
     reviewBadge.textContent = String(items.length);
 
     const liveIds = new Set(items.map((item) => item.id));
@@ -794,7 +888,7 @@
       return;
     }
 
-    groupReviewItems(items).forEach((group) => {
+    groupByCompanyHeader(items).forEach((group) => {
       const header = document.createElement("li");
       header.className = "review-group-header";
       header.textContent = group.company;
@@ -811,15 +905,6 @@
       renderReviewItems(items);
     } catch (err) {
       // non-critical, leave the list as-is
-    }
-  }
-
-  async function resolveReviewItem(id, action) {
-    try {
-      await api(`/gmail/review-items/${id}/${action}`, { method: "POST" });
-      loadReviewItems();
-    } catch (err) {
-      showToast(err.message, true);
     }
   }
 
@@ -867,22 +952,61 @@
     }
   });
 
+  // ---------- Sync auto-continue ----------
+  // One click keeps calling /sync again while the server says there's more
+  // (has_more), accumulating totals, until caught up or the user cancels
+  // between batches - a real backlog shouldn't need a manual re-click every
+  // ~100 emails.
+  let syncCancelled = false;
+
+  function renderSyncProgress(totals, extra) {
+    const parts = [
+      `Scanned ${totals.scanned}`,
+      `${totals.updated} updated`,
+      `${totals.needsReview} need review`,
+      `${totals.skipped} skipped`,
+    ];
+    syncGmailHint.textContent = parts.join(", ") + (extra ? ` - ${extra}` : "");
+  }
+
   syncGmailBtn.addEventListener("click", async () => {
+    syncCancelled = false;
     setLoading(syncGmailBtn, true, "Syncing...");
-    syncGmailHint.textContent = "";
+    syncGmailStopBtn.hidden = false;
+    const totals = { scanned: 0, updated: 0, needsReview: 0, skipped: 0 };
+
     try {
-      const data = await api("/gmail/sync", { method: "POST" });
-      syncGmailHint.textContent =
-        `Scanned ${data.scanned} - ${data.updated.length} updated, ${data.needs_review} need review, ${data.skipped} skipped.` +
-        (data.has_more ? " More mail remains; sync again to continue." : "");
-      loadReviewItems();
-      loadDashboard();
-      loadApplications();
+      for (;;) {
+        renderSyncProgress(totals, "syncing...");
+        const data = await api("/gmail/sync", { method: "POST" });
+        totals.scanned += data.scanned;
+        totals.updated += data.updated.length;
+        totals.needsReview += data.needs_review;
+        totals.skipped += data.skipped;
+        loadReviewItems();
+        loadDashboard();
+        loadApplications();
+
+        if (!data.has_more) {
+          renderSyncProgress(totals, "all caught up.");
+          break;
+        }
+        if (syncCancelled) {
+          renderSyncProgress(totals, "stopped - more mail remains, sync again to continue.");
+          break;
+        }
+        renderSyncProgress(totals, "more mail remains, continuing...");
+      }
     } catch (err) {
-      syncGmailHint.textContent = err.message;
+      renderSyncProgress(totals, err.message);
     } finally {
       setLoading(syncGmailBtn, false);
+      syncGmailStopBtn.hidden = true;
     }
+  });
+
+  syncGmailStopBtn.addEventListener("click", () => {
+    syncCancelled = true;
   });
 
   // ---------- Dashboard ----------

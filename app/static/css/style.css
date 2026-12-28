@@ -365,6 +365,8 @@ input:focus, textarea:focus {
 
 .section-header .page-title { margin: 0; }
 
+.section-header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
 /* ---------- Dashboard ---------- */
 
 .stat-cards {
@@ -448,9 +450,30 @@ input:focus, textarea:focus {
 .review-item:last-child { border-bottom: none; }
 
 .review-item-subject { font-weight: 600; color: var(--text); }
+.review-item-count-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background-color: var(--tint-applied-bg);
+  color: var(--tint-applied-text);
+  font-size: 11px;
+  font-weight: 700;
+}
 .review-item-meta { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
 .review-item-snippet { color: var(--text-secondary); font-size: 13px; margin: 8px 0; }
-.review-item-reason { font-size: 13px; color: var(--navy); margin: 0 0 10px; }
+.review-item-reason { font-size: 13px; color: var(--navy); margin: 0 0 6px; }
+
+.btn-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.review-item-details-toggle { margin: 0 0 6px; display: block; }
 
 .review-item-actions { display: flex; gap: 10px; }
 .review-item-actions .btn-secondary,
@@ -492,7 +515,7 @@ input:focus, textarea:focus {
 .review-item-reason-detail {
   font-size: 12px;
   color: var(--text-secondary);
-  margin: -6px 0 10px;
+  margin: 4px 0 10px;
 }
 
 .review-edit-row {
@@ -531,6 +554,10 @@ input:focus, textarea:focus {
 }
 .review-candidate-option input[type="radio"] { margin-top: 3px; cursor: pointer; flex-shrink: 0; }
 .review-candidate-option span { min-width: 0; overflow-wrap: anywhere; }
+.review-candidate-option > span { display: flex; flex-direction: column; gap: 2px; }
+.review-candidate-why { font-size: 11px; color: var(--text-secondary); font-style: italic; }
+
+.review-candidate-search { width: 100%; margin: 4px 0 8px; }
 
 /* ---------- Applications tab ---------- */
 
@@ -807,4 +834,10 @@ input:focus, textarea:focus {
   .review-item-actions { flex-wrap: wrap; }
   .review-item-actions .btn-secondary,
   .review-item-actions .btn-primary { flex: 1 1 auto; }
+
+  .section-header-actions { width: 100%; }
+  .section-header-actions .btn-primary,
+  .section-header-actions .btn-secondary { flex: 1 1 auto; }
+  .review-item-subject { overflow-wrap: anywhere; }
+  .review-candidate-option { flex-wrap: wrap; }
 }
