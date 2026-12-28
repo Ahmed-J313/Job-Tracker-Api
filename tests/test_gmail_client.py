@@ -1,6 +1,8 @@
 import base64
 from unittest.mock import MagicMock, patch
 
+from datetime import datetime
+
 from app.gmail_client import (
     ATS_SENDER_DOMAINS,
     DEFAULT_SYNC_QUERY,
@@ -217,6 +219,58 @@ def test_get_message_summary_uses_full_format():
     assert result["snippet"] == "hi there"
     assert result["body"] == "the body content"
     assert result["list_unsubscribe"] is None
+    assert result["email_at"] is None  # no internalDate in this fixture
+
+
+def test_get_message_summary_parses_internal_date():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "threadId": "thread-123",
+        "snippet": "hi there",
+        "internalDate": "1764288000000",  # 2025-11-28T00:00:00Z
+        "payload": {
+            "headers": [
+                {"name": "Subject", "value": "Hello"},
+                {"name": "From", "value": "a@b.com"},
+            ],
+            "mimeType": "text/plain",
+            "body": {"data": _b64("the body content")},
+        },
+    }
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp):
+        result = get_message_summary("fake-token", "msg1")
+
+    assert result["email_at"] == datetime(2025, 11, 28, 0, 0, 0)
+
+
+def test_get_message_summary_missing_internal_date_is_none():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "threadId": "thread-123",
+        "snippet": "hi there",
+        "payload": {"headers": [], "mimeType": "text/plain", "body": {"data": _b64("body")}},
+    }
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp):
+        result = get_message_summary("fake-token", "msg1")
+
+    assert result["email_at"] is None
+
+
+def test_get_message_summary_malformed_internal_date_is_none():
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "threadId": "thread-123",
+        "snippet": "hi there",
+        "internalDate": "not-a-number",
+        "payload": {"headers": [], "mimeType": "text/plain", "body": {"data": _b64("body")}},
+    }
+    mock_resp.raise_for_status.return_value = None
+    with patch("app.gmail_client.requests.get", return_value=mock_resp):
+        result = get_message_summary("fake-token", "msg1")
+
+    assert result["email_at"] is None
 
 
 def test_get_message_summary_picks_up_list_unsubscribe_header():

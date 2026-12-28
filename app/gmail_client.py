@@ -1,5 +1,6 @@
 import base64
 import re
+from datetime import datetime
 from html.parser import HTMLParser
 
 import requests
@@ -172,6 +173,18 @@ def list_recent_message_ids(access_token, query=DEFAULT_SYNC_QUERY, max_results=
     return message_ids
 
 
+def _parse_internal_date(internal_date):
+    # Gmail's internalDate is epoch milliseconds as a string - missing or
+    # malformed is treated as unknown rather than raising, since a sync
+    # shouldn't fail over a date field it can live without.
+    if not internal_date:
+        return None
+    try:
+        return datetime.utcfromtimestamp(int(internal_date) / 1000)
+    except (TypeError, ValueError):
+        return None
+
+
 def get_message_summary(access_token, message_id):
     resp = requests.get(
         f"{GMAIL_API_BASE}/messages/{message_id}",
@@ -194,4 +207,5 @@ def get_message_summary(access_token, message_id):
         "snippet": data.get("snippet", ""),
         "body": extract_body_text(payload),
         "list_unsubscribe": headers.get("list-unsubscribe"),
+        "email_at": _parse_internal_date(data.get("internalDate")),
     }
