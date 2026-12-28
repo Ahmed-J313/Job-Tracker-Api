@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -287,12 +287,19 @@ def test_sync_dedups_already_processed_messages(client, app, gmail_connected_use
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
         "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
-    ), patch("app.gmail.get_message_summary") as mock_get:
+    ), patch(
+        "app.gmail.get_message_summary", return_value={
+            "id": "msg1", "subject": "s", "sender": "a@b.com", "snippet": "s", "body": "b", "email_at": None,
+        }
+    ) as mock_get:
         resp = client.post("/api/gmail/sync", headers=auth_headers)
 
     assert resp.status_code == 200
-    assert resp.get_json()["scanned"] == 0
-    mock_get.assert_not_called()
+    # msg1 is already processed, so the main discovery loop never touches
+    # it again - the single call below is the email_at backfill pass, not
+    # a reclassification.
+    assert resp.get_json()["scanned"] == 1
+    mock_get.assert_called_once_with("fake-access-token", "msg1")
 
 
 # ---------- /review-items ----------
@@ -1712,8 +1719,13 @@ def test_sync_platform_sender_skips_do_not_consume_classifier_cap(client, app, g
     assert mock_analyze.call_count == 1
 
 
-def test_sync_classifier_bound_cap_stops_at_exactly_twenty(client, app, gmail_connected_user, auth_headers):
-    ids = [f"msg{i}" for i in range(25)]
+def test_sync_classifier_bound_cap_stops_at_exactly_hundred_and_reports_totals(
+    client, app, gmail_connected_user, auth_headers
+):
+    # Phase 5B: one /sync call is one user click, and the per-click
+    # classifier-bound budget is 100 (up from 20) so a real backlog makes
+    # meaningful progress without needing a manual re-click every time.
+    ids = [f"msg{i}" for i in range(110)]
 
     with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
         "app.gmail.list_message_ids_page", return_value=(ids, None)
@@ -1726,8 +1738,12 @@ def test_sync_classifier_bound_cap_stops_at_exactly_twenty(client, app, gmail_co
 
     assert resp.status_code == 200
     data = resp.get_json()
-    assert mock_analyze.call_count == 20
-    assert data["needs_review"] == 20
+    assert mock_analyze.call_count == 100
+    assert data["scanned"] == 100
+    assert data["needs_review"] == 100
+    # No suggested_company/candidates on any of these - nothing to group by,
+    # so each stays its own singleton group.
+    assert data["needs_review_groups"] == 100
     assert data["has_more"] is True
 
 
@@ -1828,8 +1844,10 @@ def test_sync_never_refetches_already_processed_ids(client, app, gmail_connected
         resp = client.post("/api/gmail/sync", headers=auth_headers)
 
     assert resp.status_code == 200
-    assert resp.get_json()["scanned"] == 1
-    assert mock_get.call_count == 1
+    # msg1 is re-fetched once, but only to backfill its missing email_at -
+    # it's not reclassified or reprocessed as new mail.
+    assert resp.get_json()["scanned"] == 2
+    assert mock_get.call_count == 2
     assert mock_get.call_args.args[1] == "msg2"
 
 
@@ -1957,3 +1975,498 @@ def test_sync_auto_create_in_earlier_page_matches_later_email_same_sync(
         apps = Application.query.filter_by(user_id=gmail_connected_user, company="NovaCloud").all()
         assert len(apps) == 1  # the second email updated the one auto-created in the first page
         assert apps[0].status == "interviewing"
+
+
+# ---------- Phase 5B: dates, staleness, grouping, ranking ----------
+
+
+def test_sync_confirmation_auto_create_uses_email_date_not_sync_date(client, app, gmail_connected_user, auth_headers):
+    email_at = datetime(2026, 1, 5, 12, 0, 0)
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={**_plain_email("msg1"), "email_at": email_at},
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=None,
+            status="applied",
+            confident=True,
+            reason="confirmation",
+            suggested_company="Initrode",
+            suggested_role="Analyst",
+            auto_create=True,
+        ),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        appn = Application.query.filter_by(user_id=gmail_connected_user, company="Initrode").first()
+        assert appn.date_applied == email_at.date()
+        assert appn.status_email_at == email_at
+
+
+def test_sync_unknown_rejection_auto_create_does_not_fake_date_applied(client, app, gmail_connected_user, auth_headers):
+    email_at = datetime(2026, 1, 5, 12, 0, 0)
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={**_plain_email("msg1"), "email_at": email_at},
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=None,
+            status="rejected",
+            confident=True,
+            reason="rejection for a role never confirmed as applied",
+            suggested_company="Initrode",
+            suggested_role="Analyst",
+            auto_create=True,
+        ),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        appn = Application.query.filter_by(user_id=gmail_connected_user, company="Initrode").first()
+        assert appn.status == "rejected"
+        assert appn.date_applied is None  # no confirmation was ever seen - null, not the sync date
+
+
+def test_sync_older_confirmation_later_fills_date_applied(client, app, gmail_connected_user, auth_headers):
+    with app.app_context():
+        appn = Application(
+            user_id=gmail_connected_user,
+            company="Initrode",
+            role_title="Analyst",
+            status="interviewing",
+            date_applied=None,
+            sync_updated_at=datetime(2026, 1, 10),
+        )
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+
+    confirmation_email_at = datetime(2025, 12, 1)  # applied well before the interview was even discovered
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={**_plain_email("msg1"), "email_at": confirmation_email_at},
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=app_id,
+            status="applied",
+            confident=True,
+            reason="application-received confirmation",
+        ),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        appn = _db.session.get(Application, app_id)
+        assert appn.date_applied == confirmation_email_at.date()
+        assert appn.status == "interviewing"  # not moved backward by the older "applied" signal
+
+
+def test_sync_oldest_first_batch_processing_fills_date_from_older_confirmation_before_rejection(
+    client, app, gmail_connected_user, auth_headers
+):
+    # Gmail discovery is newest-first: the rejection (newer, unknown
+    # employer) is listed before the applied confirmation (older), both
+    # brand new to this sync, for the very same employer+role. Oldest-first
+    # processing means the confirmation is applied first - creating the
+    # application with its real applied date - and the rejection then
+    # correctly updates that same application forward, rather than the
+    # rejection creating it first and the older confirmation's applied
+    # date being lost once it's (correctly) recognized as stale.
+    def fake_analyze(email, applications):
+        if email["id"] == "msg_rejection":
+            same = [a for a in applications if a.company == "Globex"]
+            if same:
+                return EmailResult(application_id=same[0].id, status="rejected", confident=True, reason="rejected")
+            return EmailResult(
+                application_id=None,
+                status="rejected",
+                confident=True,
+                reason="rejected, unknown employer",
+                suggested_company="Globex",
+                suggested_role="Analyst",
+                auto_create=True,
+            )
+        return EmailResult(
+            application_id=None,
+            status="applied",
+            confident=True,
+            reason="confirmation",
+            suggested_company="Globex",
+            suggested_role="Analyst",
+            auto_create=True,
+        )
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg_rejection", "msg_confirmation"], None)
+    ), patch(
+        "app.gmail.get_message_summary",
+        side_effect=lambda token, mid: {
+            **_plain_email(mid),
+            "email_at": datetime(2026, 1, 20) if mid == "msg_rejection" else datetime(2026, 1, 5),
+        },
+    ), patch(
+        "app.gmail.analyze_email", side_effect=fake_analyze
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    with app.app_context():
+        apps = Application.query.filter_by(user_id=gmail_connected_user, company="Globex").all()
+        assert len(apps) == 1  # not a duplicate/reapplication row
+        assert apps[0].status == "rejected"
+        assert apps[0].date_applied == date(2026, 1, 5)  # preserved from the older confirmation
+
+
+def test_sync_stale_status_update_ignored_across_separate_sync_calls(client, app, gmail_connected_user, auth_headers):
+    # The staleness guard must hold across two separate /sync calls too,
+    # using the REAL classifier (not mocked) so this actually round-trips
+    # application.status_email_at through the database between calls - a
+    # rejection recorded in an earlier call must not be undone by an older,
+    # later-discovered status-bearing email for the same role.
+    with app.app_context():
+        appn = Application(
+            user_id=gmail_connected_user, company="Citizens", role_title="Universal Banker", status="applied",
+        )
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg_rejection"], None)
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg_rejection",
+            "subject": "Citizens application update",
+            "sender": "careers@icims.com",
+            "snippet": "unfortunately, we will not be moving forward with your application",
+            "body": "This is regarding your application for the Universal Banker role at Citizens.",
+            "email_at": datetime(2026, 1, 20),
+        },
+    ):
+        resp1 = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp1.status_code == 200
+
+    with app.app_context():
+        appn = _db.session.get(Application, app_id)
+        assert appn.status == "rejected"
+        assert appn.status_email_at == datetime(2026, 1, 20)
+
+    # A later sync discovers an older interview-type signal for the same
+    # role - must not reopen the rejection or suggest a reapplication.
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg_old_interview"], None)
+    ), patch(
+        "app.gmail.get_message_summary",
+        return_value={
+            "id": "msg_old_interview",
+            "subject": "Citizens interview",
+            "sender": "careers@icims.com",
+            "snippet": "schedule an interview",
+            "body": "We would like to schedule an interview for the Universal Banker role at Citizens.",
+            "email_at": datetime(2026, 1, 5),
+        },
+    ):
+        resp2 = client.post("/api/gmail/sync", headers=auth_headers)
+    assert resp2.status_code == 200
+    data2 = resp2.get_json()
+    assert data2["needs_review"] == 0  # no reapplication suggestion
+    with app.app_context():
+        appn = _db.session.get(Application, app_id)
+        assert appn.status == "rejected"  # never reopened
+
+
+def test_sync_unknown_confident_interview_auto_creates(client, app, gmail_connected_user, auth_headers):
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1"], None)
+    ), patch(
+        "app.gmail.get_message_summary", return_value=_plain_email("msg1", sender="hr@novacloud.com")
+    ), patch(
+        "app.gmail.analyze_email",
+        return_value=EmailResult(
+            application_id=None,
+            status="interviewing",
+            confident=True,
+            reason="interview invite",
+            suggested_company="NovaCloud",
+            suggested_role="Data Analyst",
+            auto_create=True,
+        ),
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert len(data["updated"]) == 1
+    assert data["needs_review"] == 0
+    with app.app_context():
+        appn = Application.query.filter_by(user_id=gmail_connected_user, company="NovaCloud").first()
+        assert appn.status == "interviewing"
+
+
+def test_duplicate_review_items_collapse_into_one_group(client, app, gmail_connected_user, auth_headers):
+    with app.app_context():
+        appn = Application(
+            user_id=gmail_connected_user, company="Citizens", role_title="Universal Banker", status="applied",
+        )
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+
+    def fake_analyze(email, applications):
+        return EmailResult(
+            application_id=None,
+            status=None,
+            confident=False,
+            reason=f"HireVue reminder {email['id']}",
+            candidate_application_ids=[app_id],
+            suggested_status=None,
+            reason_code="unmappable_update",
+        )
+
+    with patch("app.gmail.refresh_access_token", return_value="fake-access-token"), patch(
+        "app.gmail.list_message_ids_page", return_value=(["msg1", "msg2", "msg3"], None)
+    ), patch(
+        "app.gmail.get_message_summary", side_effect=lambda token, mid: _plain_email(mid)
+    ), patch(
+        "app.gmail.analyze_email", side_effect=fake_analyze
+    ):
+        resp = client.post("/api/gmail/sync", headers=auth_headers)
+
+    assert resp.status_code == 200
+    assert resp.get_json()["needs_review"] == 3
+    assert resp.get_json()["needs_review_groups"] == 1
+
+    resp2 = client.get("/api/gmail/review-items", headers=auth_headers)
+    items = resp2.get_json()
+    assert len(items) == 1
+    assert items[0]["grouped_count"] == 3
+    assert len(items[0]["grouped_item_ids"]) == 3
+
+
+def test_existing_duplicate_review_rows_collapse_in_get_without_cleanup(client, app, user, auth_headers):
+    # Rows created before grouping existed (e.g. by an earlier version of
+    # sync) must still collapse in GET - this is read-time grouping, no
+    # migration/backfill of the rows themselves required.
+    with app.app_context():
+        appn = Application(user_id=user, company="JPMorganChase", role_title="Analyst", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+        items = [
+            EmailReviewItem(
+                user_id=user,
+                gmail_message_id=f"m{i}",
+                reason="Virtual Job Tryout reminder",
+                candidate_application_ids=[app_id],
+                reason_code="unmappable_update",
+            )
+            for i in range(4)
+        ]
+        _db.session.add_all(items)
+        _db.session.commit()
+
+    resp = client.get("/api/gmail/review-items", headers=auth_headers)
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert len(data) == 1
+    assert data[0]["grouped_count"] == 4
+
+
+def test_grouped_dismiss_resolves_all_linked_items(client, app, user, auth_headers):
+    with app.app_context():
+        appn = Application(user_id=user, company="Citizens", role_title="Universal Banker", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+        items = [
+            EmailReviewItem(
+                user_id=user,
+                gmail_message_id=f"m{i}",
+                reason="reminder",
+                candidate_application_ids=[app_id],
+                reason_code="unmappable_update",
+            )
+            for i in range(3)
+        ]
+        _db.session.add_all(items)
+        _db.session.commit()
+
+    resp = client.get("/api/gmail/review-items", headers=auth_headers)
+    group = resp.get_json()[0]
+    assert group["grouped_count"] == 3
+
+    resp2 = client.post(
+        "/api/gmail/review-items/bulk-dismiss", headers=auth_headers, json={"item_ids": group["grouped_item_ids"]}
+    )
+    assert resp2.get_json()["dismissed"] == 3
+
+    resp3 = client.get("/api/gmail/review-items", headers=auth_headers)
+    assert resp3.get_json() == []
+
+
+def test_grouped_assign_resolves_all_linked_items_and_backfills_processed_emails(client, app, user, auth_headers):
+    with app.app_context():
+        appn = Application(user_id=user, company="Citizens", role_title="Universal Banker", status="applied")
+        _db.session.add(appn)
+        _db.session.commit()
+        app_id = appn.id
+        for i in range(3):
+            _db.session.add(ProcessedEmail(user_id=user, gmail_message_id=f"m{i}"))
+        items = [
+            EmailReviewItem(
+                user_id=user,
+                gmail_message_id=f"m{i}",
+                reason="reminder",
+                candidate_application_ids=[app_id],
+                reason_code="unmappable_update",
+            )
+            for i in range(3)
+        ]
+        _db.session.add_all(items)
+        _db.session.commit()
+        item_ids = [item.id for item in items]
+
+    resp = client.post(
+        "/api/gmail/review-items/bulk-assign",
+        headers=auth_headers,
+        json={"item_ids": item_ids, "application_id": app_id, "apply_status": True},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["assigned"] == 3
+
+    with app.app_context():
+        for i in range(3):
+            pe = ProcessedEmail.query.filter_by(gmail_message_id=f"m{i}").first()
+            assert pe.application_id == app_id
+        for item_id in item_ids:
+            item = _db.session.get(EmailReviewItem, item_id)
+            assert item.resolution == "resolved"
+            assert item.selected_application_id == app_id
+
+
+def test_grouped_create_application_resolves_all_linked_items(client, app, user, auth_headers):
+    with app.app_context():
+        items = [
+            EmailReviewItem(
+                user_id=user,
+                gmail_message_id=f"m{i}",
+                reason="new app",
+                kind="new_application",
+                suggested_company="Initrode",
+                suggested_role="Analyst",
+            )
+            for i in range(3)
+        ]
+        for i in range(3):
+            _db.session.add(ProcessedEmail(user_id=user, gmail_message_id=f"m{i}"))
+        _db.session.add_all(items)
+        _db.session.commit()
+        item_ids = [item.id for item in items]
+
+    resp = client.post(
+        "/api/gmail/review-items/bulk-create-applications",
+        headers=auth_headers,
+        json={"item_ids": item_ids},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["created"] == 1  # all 3 dedupe to the same new application
+
+    with app.app_context():
+        apps = Application.query.filter_by(user_id=user, company="Initrode").all()
+        assert len(apps) == 1
+        for i in range(3):
+            pe = ProcessedEmail.query.filter_by(gmail_message_id=f"m{i}").first()
+            assert pe.application_id == apps[0].id
+        for item_id in item_ids:
+            item = _db.session.get(EmailReviewItem, item_id)
+            assert item.resolution == "resolved"
+
+
+def test_ambiguous_unknown_employer_review_item_gets_ranked_candidates(client, app, user, auth_headers):
+    with app.app_context():
+        close_match = Application(
+            user_id=user,
+            company="Catholic Charities",
+            role_title="Help Desk Associate",
+            status="applied",
+            date_applied=date(2026, 11, 25),
+        )
+        unrelated = Application(user_id=user, company="Acme", role_title="Sales Rep", status="applied")
+        _db.session.add_all([close_match, unrelated])
+        _db.session.commit()
+        close_match_id = close_match.id
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            subject="Dayforce status update",
+            snippet="Your status has changed.",
+            reason="unknown employer, no confident match",
+            kind="ambiguous",
+            suggested_role="Help Desk Associate",
+            reason_code="unknown_employer",
+            email_at=datetime(2026, 11, 28),
+        )
+        _db.session.add(item)
+        _db.session.commit()
+
+    resp = client.get("/api/gmail/review-items", headers=auth_headers)
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert len(data) == 1
+    candidates = data[0]["candidates"]
+    assert len(candidates) >= 1
+    assert candidates[0]["id"] == close_match_id
+    assert "match_reason" in candidates[0]
+
+
+def test_dayforce_style_unknown_employer_ranks_requisition_match_first(client, app, user, auth_headers):
+    with app.app_context():
+        wrong_req = Application(
+            user_id=user,
+            company="Some Co",
+            role_title="Help Desk Associate-1111-111-X",
+            status="applied",
+            date_applied=date(2026, 11, 20),
+        )
+        right_req = Application(
+            user_id=user,
+            company="Catholic Charities",
+            role_title="Help Desk Associate-9171-321-N",
+            status="applied",
+            date_applied=date(2026, 10, 1),
+        )
+        _db.session.add_all([wrong_req, right_req])
+        _db.session.commit()
+        right_req_id = right_req.id
+        item = EmailReviewItem(
+            user_id=user,
+            gmail_message_id="m1",
+            subject="Dayforce status update",
+            snippet="Your application status has changed for requisition 9171-321-N.",
+            reason="unknown employer",
+            kind="ambiguous",
+            suggested_role="Help Desk Associate",
+            reason_code="unknown_employer",
+            email_at=datetime(2026, 11, 28),
+        )
+        _db.session.add(item)
+        _db.session.commit()
+
+    resp = client.get("/api/gmail/review-items", headers=auth_headers)
+    assert resp.status_code == 200
+    candidates = resp.get_json()[0]["candidates"]
+    assert candidates[0]["id"] == right_req_id
