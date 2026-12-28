@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -7,6 +8,8 @@ from app.email_classifier import (
     REQUISITION_RE,
     EmailAnalysis,
     _is_ats_vendor_name,
+    _is_stale_status_email,
+    _is_unexplained_ats_status_change,
     _match_role,
     _normalize_company,
     analyze_email,
@@ -31,11 +34,12 @@ def reset_cached_client():
 
 
 class FakeApplication:
-    def __init__(self, id, company, role_title="Engineer", status="applied"):
+    def __init__(self, id, company, role_title="Engineer", status="applied", status_email_at=None):
         self.id = id
         self.company = company
         self.role_title = role_title
         self.status = status
+        self.status_email_at = status_email_at
 
 
 # ---------- pattern_classify_status ----------
@@ -1312,9 +1316,10 @@ def test_analyze_email_does_not_overwrite_a_role_that_is_already_known():
     assert result.suggested_role is None
 
 
-def test_analyze_email_interview_signal_for_unknown_employer_stays_suggestion():
-    # Interview/rejection/offer mail for an employer not on file stays a
-    # suggestion in this phase - never silently auto-created.
+def test_analyze_email_confident_interview_for_unknown_employer_auto_creates():
+    # Phase 5B: an explicit employer + named role + confident status is
+    # unambiguous enough to track on its own - this no longer needs a human
+    # to confirm what the email already states plainly.
     email = {"subject": "Interview invite", "sender": "hr@acme.com", "snippet": "interview", "body": "interview"}
     apps = []
     fake_analysis = EmailAnalysis(
@@ -1337,9 +1342,99 @@ def test_analyze_email_interview_signal_for_unknown_employer_stays_suggestion():
     )
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
+    assert result.confident is True
+    assert result.auto_create is True
+    assert result.status == "interviewing"
+    assert result.suggested_company == "Acme"
+    assert result.suggested_role == "Engineer"
+
+
+def test_analyze_email_interview_for_unknown_employer_without_named_role_stays_suggestion():
+    # Same scenario, but the role was never stated - ambiguous enough (what
+    # would this application even be called?) that it still needs a human.
+    email = {"subject": "Interview invite", "sender": "hr@acme.com", "snippet": "interview", "body": "interview"}
+    apps = []
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="interviewing",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="interview invite from an employer not on file, role not stated",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
     assert result.confident is False
     assert result.auto_create is False
     assert result.suggested_company == "Acme"
+    assert result.reason_code == "unknown_application"
+
+
+def test_analyze_email_confident_rejection_for_unknown_employer_auto_creates():
+    email = {"subject": "Application update", "sender": "hr@initrode.com", "snippet": "unfortunately", "body": "unfortunately"}
+    apps = []
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="rejected",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Initrode",
+        suggested_role="Data Analyst",
+        mentions_multiple_roles=False,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="rejection for a role not on file",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is True
+    assert result.auto_create is True
+    assert result.status == "rejected"
+
+
+def test_analyze_email_confident_multiple_roles_unknown_employer_stays_suggestion():
+    # Role is named, but the email names more than one - auto-creating
+    # would only capture one of them (or the wrong one).
+    email = {"subject": "Update", "sender": "hr@acme.com", "snippet": "interview", "body": "interview"}
+    apps = []
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status="interviewing",
+        status_confidence="high",
+        suggest_new_application=True,
+        suggested_company="Acme",
+        suggested_role="Engineer",
+        mentions_multiple_roles=True,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="interview invite naming two roles",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is False
+    assert result.auto_create is False
 
 
 # ---------- deterministic interview-reschedule guard ----------
@@ -1722,6 +1817,179 @@ def test_analyze_email_llm_high_confidence_pick_rejected_when_same_company_ambig
     with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
         result = analyze_email(email, apps)
     assert result.confident is False
+    assert result.application_id is None
+
+
+# ---------- stale status email guard ----------
+
+
+def test_is_stale_status_email_older_than_recorded_is_stale():
+    app = FakeApplication(1, "Citizens", status="rejected", status_email_at=datetime(2026, 1, 10))
+    assert _is_stale_status_email(app, "applied", datetime(2026, 1, 1)) is True
+
+
+def test_is_stale_status_email_newer_than_recorded_is_not_stale():
+    app = FakeApplication(1, "Citizens", status="rejected", status_email_at=datetime(2026, 1, 10))
+    assert _is_stale_status_email(app, "applied", datetime(2026, 1, 15)) is False
+
+
+def test_is_stale_status_email_no_recorded_status_email_at_is_not_stale():
+    app = FakeApplication(1, "Citizens", status="rejected", status_email_at=None)
+    assert _is_stale_status_email(app, "applied", datetime(2026, 1, 1)) is False
+
+
+def test_is_stale_status_email_unknown_email_at_is_not_stale():
+    app = FakeApplication(1, "Citizens", status="rejected", status_email_at=datetime(2026, 1, 10))
+    assert _is_stale_status_email(app, "applied", None) is False
+
+
+def test_analyze_email_stale_status_update_ignored_no_reapplication_no_reopen():
+    # The exact scenario from the field report: an old "applied"
+    # confirmation for Citizens, matched by role, arrives after a rejection
+    # that was already recorded - must not suggest a reapplication or
+    # reopen the terminal status. "Thank you for applying" has no pattern-
+    # layer status keyword, so this is realistically LLM-resolved.
+    email = {
+        "subject": "Thank you for applying to Citizens",
+        "sender": "careers@icims.com",
+        "snippet": "thank you for applying",
+        "body": "Thank you for applying to Citizens for the Universal Banker role.",
+        "email_at": datetime(2026, 1, 1),
+    }
+    apps = [
+        FakeApplication(
+            1, "Citizens", role_title="Universal Banker", status="rejected",
+            status_email_at=datetime(2026, 1, 10),
+        )
+    ]
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=1,
+        application_match_confidence="high",
+        status="applied",
+        status_confidence="high",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=False,
+        noise_confidence="low",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="application-received confirmation for Citizens Universal Banker",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, apps)
+    assert result.confident is True
+    assert result.application_id is None
+    assert result.status is None
+    assert result.suggested_company is None
+    assert result.reason_code is None
+
+
+def test_analyze_email_non_stale_status_update_still_applies():
+    # Sanity check for the guard above - a genuinely newer status update for
+    # the same application must still go through normally.
+    email = {
+        "subject": "Your Citizens interview",
+        "sender": "careers@icims.com",
+        "snippet": "schedule an interview",
+        "body": "We'd like to schedule an interview for the Universal Banker role.",
+        "email_at": datetime(2026, 1, 20),
+    }
+    apps = [
+        FakeApplication(
+            1, "Citizens", role_title="Universal Banker", status="applied",
+            status_email_at=datetime(2026, 1, 1),
+        )
+    ]
+    result = analyze_email(email, apps)
+    assert result.confident is True
+    assert result.application_id == 1
+    assert result.status == "interviewing"
+
+
+# ---------- ATS status-changed-with-no-detail guard ----------
+
+
+def test_is_unexplained_ats_status_change_true_for_ats_sender_and_phrase():
+    assert _is_unexplained_ats_status_change("no-reply@applytojob.com", "Your application status has changed.") is True
+
+
+def test_is_unexplained_ats_status_change_false_for_non_ats_sender():
+    assert _is_unexplained_ats_status_change("no-reply@marketing.example.com", "Your application status has changed.") is False
+
+
+def test_is_unexplained_ats_status_change_false_without_phrase():
+    assert _is_unexplained_ats_status_change("no-reply@applytojob.com", "Thanks for applying!") is False
+
+
+def test_analyze_email_ats_status_changed_no_employer_goes_to_review_not_silent_skip():
+    # The holdout miss: an ATS sends a bare "your status has changed" nudge
+    # with no employer/role/outcome named - must reach a human, never be
+    # silently treated as a noisy job-board notification.
+    email = {
+        "subject": "Application status update",
+        "sender": "notifications@applytojob.com",
+        "snippet": "Your application status has changed.",
+        "body": "Your application status has changed. Log in to view your updated status.",
+    }
+    fake_analysis = EmailAnalysis(
+        is_job_related=True,
+        application_id=None,
+        application_match_confidence="low",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=True,
+        noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="automated status-change notification from a job platform with no specific employer or role identified",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, [])
+    assert result.confident is False
+    assert result.reason_code == "unknown_employer"
+
+
+def test_analyze_email_marketing_from_ats_domain_still_skips():
+    # Same ATS sender, but no "status changed" wording and the model calls
+    # it noise on its own merits (e.g. a newsletter) - must still skip.
+    email = {
+        "subject": "New roles this week",
+        "sender": "newsletter@applytojob.com",
+        "snippet": "Check out these jobs",
+        "body": "Check out these jobs you might like. Browse more jobs on our site.",
+    }
+    fake_analysis = EmailAnalysis(
+        is_job_related=False,
+        application_id=None,
+        application_match_confidence="low",
+        status=None,
+        status_confidence="low",
+        suggest_new_application=False,
+        suggested_company=None,
+        suggested_role=None,
+        mentions_multiple_roles=False,
+        is_noise=True,
+        noise_confidence="high",
+        is_incomplete_application=False,
+        incomplete_application_confidence="low",
+        is_unmappable_update=False,
+        unmappable_update_confidence="low",
+        reason="job-alert newsletter, not a real touchpoint",
+    )
+    with patch("app.email_classifier.llm_classify_and_match", return_value=fake_analysis):
+        result = analyze_email(email, [])
+    assert result.confident is True
     assert result.application_id is None
 
 

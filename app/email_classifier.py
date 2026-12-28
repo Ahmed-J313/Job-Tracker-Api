@@ -5,6 +5,8 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel
 
+from app.gmail_client import is_ats_sender
+
 CLAUDE_MODEL = "claude-haiku-4-5"
 
 PLATFORM_SENDER_DOMAINS = {
@@ -336,6 +338,25 @@ def _sender_domain(sender):
     return match.group(1).lower() if match else None
 
 
+# An ATS sends this kind of "your status changed" nudge with zero specifics
+# all the time - it's real applicant-tracking mail (never marketing), but
+# with nothing to act on it reads as noise unless this phrase list catches
+# it, so it still reaches a human instead of being silently dropped.
+STATUS_CHANGED_NO_DETAIL_PHRASES = (
+    "status has changed",
+    "status change",
+    "application status has been updated",
+    "application status update",
+    "your status has been updated",
+    "there has been an update to your application status",
+    "your application status has changed",
+)
+
+
+def _is_unexplained_ats_status_change(sender, match_text):
+    return is_ats_sender(sender) and any(p in match_text.lower() for p in STATUS_CHANGED_NO_DETAIL_PHRASES)
+
+
 def is_platform_sender(sender):
     domain = _sender_domain(sender)
     if not domain:
@@ -466,6 +487,19 @@ def _is_reapplication_after_terminal(application, status):
     return status == "applied" and application.status in ("offer", "rejected")
 
 
+def _is_stale_status_email(application, status, email_at):
+    # A status-bearing email that arrived (or was discovered) late, dated
+    # before the last status email already recorded for this application,
+    # must never override it or read as a reapplication - it's a delayed
+    # duplicate, not new information.
+    return (
+        status is not None
+        and email_at is not None
+        and getattr(application, "status_email_at", None) is not None
+        and email_at < application.status_email_at
+    )
+
+
 def _is_unmappable_update(analysis, status):
     # A withdrawal, interview cancellation, or indefinite delay touches a
     # known application but doesn't fit applied/interviewing/offer/rejected -
@@ -495,8 +529,12 @@ def analyze_email(email, applications):
     if is_marketing_followup(match_text):
         return EmailResult(None, None, True, "Marketing follow-up referencing a prior application, not a new touchpoint.")
 
+    email_at = email.get("email_at")
     status, status_confident = pattern_classify_status(text)
     application, match_confident = pattern_match_application(match_text, applications)
+
+    if match_confident and _is_stale_status_email(application, status, email_at):
+        return EmailResult(None, None, True, "Status update is older than a status change already recorded for this application.")
 
     if (
         match_confident
@@ -579,6 +617,11 @@ def analyze_email(email, applications):
                     )
                 if outcome == "matched" and _is_contradictory_noise(analysis, status):
                     return EmailResult(None, None, False, analysis.reason)
+                if outcome == "matched" and _is_stale_status_email(matched_app, status, email_at):
+                    # A late-arriving older confirmation/status email for an
+                    # application we've since moved past - never a fresh
+                    # reapplication signal and never reopens anything.
+                    return EmailResult(None, None, True, "Status update is older than a status change already recorded for this application.")
                 if outcome == "matched":
                     if _is_reapplication_after_terminal(matched_app, status):
                         return EmailResult(
@@ -653,6 +696,22 @@ def analyze_email(email, applications):
                     suggested_status="applied",
                     reason_code="multiple_roles",
                 )
+            # A confident interview/assessment/rejection/offer signal for a
+            # genuinely new employer, with the role explicitly named (never
+            # invented), is unambiguous enough to track on its own - sending
+            # every such touchpoint to review just to have a human confirm
+            # what the email already states plainly is unnecessary burden.
+            # An unnamed role stays ambiguous and falls through to review.
+            if status is not None and analysis.suggested_role and not analysis.mentions_multiple_roles:
+                return EmailResult(
+                    None,
+                    status,
+                    True,
+                    analysis.reason,
+                    suggested_company=analysis.suggested_company,
+                    suggested_role=analysis.suggested_role,
+                    auto_create=True,
+                )
             return EmailResult(
                 None,
                 None,
@@ -663,7 +722,12 @@ def analyze_email(email, applications):
                 suggested_status=status,
                 reason_code="unknown_application",
             )
-        if status is None and analysis.is_noise and analysis.noise_confidence == "high":
+        if (
+            status is None
+            and analysis.is_noise
+            and analysis.noise_confidence == "high"
+            and not _is_unexplained_ats_status_change(email["sender"], match_text)
+        ):
             # Explicit noise signal, not inferred from match confidence - low
             # application-match confidence alone can also mean genuine
             # uncertainty about a real email, and silently skipping that could
@@ -673,6 +737,9 @@ def analyze_email(email, applications):
 
     if _is_contradictory_noise(analysis, status):
         return EmailResult(None, None, False, analysis.reason)
+
+    if _is_stale_status_email(application, status, email_at):
+        return EmailResult(None, None, True, "Status update is older than a status change already recorded for this application.")
 
     if _is_reapplication_after_terminal(application, status):
         return EmailResult(
