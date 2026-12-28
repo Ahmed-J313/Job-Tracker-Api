@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import datetime
 
 from sqlalchemy import JSON
 from sqlalchemy.dialects.postgresql import JSONB
@@ -41,6 +41,10 @@ class ProcessedEmail(db.Model):
     application_id = db.Column(
         db.Integer, db.ForeignKey("application.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # Gmail's internalDate for this message - when it actually landed, not
+    # when we happened to sync it. Null for rows processed before this
+    # column existed; backfilled opportunistically during later syncs.
+    email_at = db.Column(db.DateTime, nullable=True)
     processed_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     __table_args__ = (
@@ -66,6 +70,10 @@ class EmailReviewItem(db.Model):
     selected_application_id = db.Column(
         db.Integer, db.ForeignKey("application.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # When the underlying email actually landed (Gmail internalDate) - used
+    # for grouping's "latest email date" and for showing a real date on
+    # review items instead of just "created in our DB at X".
+    email_at = db.Column(db.DateTime, nullable=True)
     resolution = db.Column(db.String(16))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     resolved_at = db.Column(db.DateTime)
@@ -95,6 +103,7 @@ class EmailReviewItem(db.Model):
             "reason_code": self.reason_code,
             "thread_id": self.thread_id,
             "selected_application_id": self.selected_application_id,
+            "email_at": self.email_at.isoformat() if self.email_at else None,
             "resolution": self.resolution,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
@@ -109,10 +118,19 @@ class Application(db.Model):
     role_title = db.Column(db.String(255), nullable=False)
     platform = db.Column(db.String(255))
     status = db.Column(db.String(32), nullable=False, default="applied")
-    date_applied = db.Column(db.Date, default=date.today)
+    # Nullable on purpose: a sync-discovered interview/rejection/offer for
+    # an employer with no "applied" confirmation ever seen has no real
+    # applied date to report - null beats guessing the sync date. Manual
+    # creation (applications.py) always passes an explicit date, so this
+    # column default only matters for call sites that don't.
+    date_applied = db.Column(db.Date, nullable=True)
     job_url = db.Column(db.String(1024))
     notes = db.Column(db.Text)
     sync_updated_at = db.Column(db.DateTime, nullable=True)
+    # The email_at of the last email that actually changed status - lets a
+    # late-arriving, older email be recognized as stale and ignored instead
+    # of reopening or "reapplying" over a status we already recorded.
+    status_email_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -127,6 +145,7 @@ class Application(db.Model):
             "job_url": self.job_url,
             "notes": self.notes,
             "sync_updated_at": self.sync_updated_at.isoformat() if self.sync_updated_at else None,
+            "status_email_at": self.status_email_at.isoformat() if self.status_email_at else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
